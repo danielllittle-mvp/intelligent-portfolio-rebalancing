@@ -17,6 +17,7 @@ from copilot.auth import TokenVerifier, Unauthorized
 from copilot.compliance.governance import GovernanceError
 from copilot.data.repository import NotEntitled
 from copilot.services import CopilotService
+from copilot.workflow.engine import Crash
 from copilot.workflow.store import IdempotencyConflict
 
 
@@ -74,6 +75,9 @@ def create_app(service: CopilotService, verifier: TokenVerifier, mcp=None) -> Fa
             raise HTTPException(403, str(exc)) from exc
         except (IdempotencyConflict, GovernanceError) as exc:
             raise HTTPException(409, str(exc)) from exc
+        except Crash as exc:
+            raise HTTPException(503, f"Processing was interrupted after the approval was saved ({exc}).  The "
+                                     "approval is preserved; resume the proposal to complete it.") from exc
 
     @app.get("/health")
     def health() -> dict:
@@ -138,27 +142,124 @@ def create_app(service: CopilotService, verifier: TokenVerifier, mcp=None) -> Fa
     return app
 
 
-INDEX_HTML = """<!doctype html><html><head><meta charset="utf-8"><title>Rebalancing Copilot</title>
-<style>body{font-family:system-ui;max-width:900px;margin:2rem auto}textarea,input{width:100%}
-pre{background:#f5f5f5;padding:1rem;overflow:auto}button{margin:.5rem .5rem .5rem 0}</style></head><body>
-<h1>Fixed Income Rebalancing Copilot</h1>
-<p>Paste an access token (from Cognito sign-in), choose a portfolio, and describe the rebalance.</p>
-<input id="token" placeholder="Access token"><input id="pid" value="P1">
-<textarea id="req" rows="3">Shorten duration by 0.5 years, cut BBB energy by 2 points, and keep tracking error under 75 bps</textarea>
+INDEX_HTML = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>Fixed Income Rebalancing Copilot</title>
+<style>
+:root{--ink:#1d2430;--muted:#5b6575;--line:#d9dee6;--bg:#f6f7f9;--ok:#1f7a4d;--warn:#9a6700;--bad:#b42318}
+*{box-sizing:border-box}body{font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:var(--ink);margin:0;background:var(--bg)}
+header{background:#fff;border-bottom:1px solid var(--line);padding:14px 24px}h1{font-size:18px;margin:0}
+header p{margin:4px 0 0;color:var(--muted)}main{max-width:1080px;margin:0 auto;padding:16px 24px 48px}
+section{background:#fff;border:1px solid var(--line);border-radius:8px;padding:14px 16px;margin-top:14px}
+h2{font-size:15px;margin:0 0 10px}label{display:block;font-weight:600;margin:8px 0 4px}
+input,textarea,select{width:100%;padding:8px;border:1px solid var(--line);border-radius:6px;font:inherit}
+.row{display:grid;grid-template-columns:1fr 160px;gap:12px}.buttons{margin-top:10px;display:flex;gap:8px;flex-wrap:wrap}
+button{padding:8px 14px;border-radius:6px;border:1px solid #2b5cab;background:#2b5cab;color:#fff;font:inherit;cursor:pointer}
+button.secondary{background:#fff;color:#2b5cab}table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}td:first-child{white-space:nowrap}
+#proposal div > h2{margin-top:18px}.pill{display:inline-block;padding:2px 10px;border-radius:999px;font-weight:600;font-size:12px;border:1px solid}
+.ok{color:var(--ok);border-color:var(--ok)}.warn{color:var(--warn);border-color:var(--warn)}.bad{color:var(--bad);border-color:var(--bad)}
+.note{color:var(--muted)}.msg{margin:8px 0 0;padding:8px 10px;border-radius:6px;background:#fff7e6;border:1px solid #f0d9a8}
+.msg.bad{background:#fdecea;border-color:#f3c2bd;color:var(--ink)}pre{background:var(--bg);padding:10px;overflow:auto;font-size:12px}
+.hidden{display:none}
+</style></head><body>
+<header><h1>Fixed Income Rebalancing Copilot</h1>
+<p>Proposes trades for portfolio manager approval; never sends orders.  Synthetic and public data only.</p></header>
+<main>
+<section><h2>Request</h2>
+<label for="token">Access token</label><input id="token" placeholder="Paste the token from Cognito sign-in (or .dev/user-a.token locally)">
+<div class="row"><div><label for="req">Rebalance request</label>
+<textarea id="req" rows="2">Shorten duration by 0.5 years, cut BBB energy by 2 points, and keep tracking error under 75 bps</textarea></div>
+<div><label for="pid">Portfolio</label><input id="pid" value="P1"></div></div>
+<div class="buttons"><button onclick="showRules()" class="secondary">Show governing rule set</button>
 <button onclick="propose()">Propose</button><button onclick="approve()">Approve intent</button>
-<pre id="out"></pre>
+<button onclick="resume()" class="secondary">Resume</button><button onclick="refresh()" class="secondary">Refresh</button></div>
+<div id="error" class="msg bad hidden"></div></section>
+<section id="rules" class="hidden"><h2>Governing rule set</h2><p id="rules-meta" class="note"></p><div id="rules-table"></div></section>
+<section id="proposal" class="hidden"><h2>Proposal <span id="pstate"></span></h2>
+<p id="pmeta" class="note"></p><div id="pmsg"></div>
+<div id="intent"></div><div id="narrative"></div><div id="report"></div><div id="trades"></div><div id="audit"></div>
+<details><summary class="note">Raw response</summary><pre id="raw"></pre></details></section>
+</main>
 <script>
-let pid=null;
+let pid = null;
+const $ = (id) => document.getElementById(id);
+function el(tag, text, cls){ const e = document.createElement(tag); if (text !== undefined && text !== null) e.textContent = String(text); if (cls) e.className = cls; return e; }
+function table(headers, rows, numeric){
+  const t = el("table"), h = el("tr");
+  headers.forEach((x, i) => h.appendChild(el("th", x, (numeric || []).includes(i) ? "num" : ""))); t.appendChild(h);
+  rows.forEach(r => { const tr = el("tr"); r.forEach((v, i) => tr.appendChild(el("td", v, (numeric || []).includes(i) ? "num" : ""))); t.appendChild(tr); });
+  return t;
+}
+function block(id, title, node){ const box = $(id); box.replaceChildren(); if (!node) return; box.appendChild(el("h2", title)); box.appendChild(node); }
+function showError(text){ const e = $("error"); e.textContent = text || ""; e.classList.toggle("hidden", !text); }
 async function call(path, method, body){
-  const r = await fetch(path,{method,headers:{"Content-Type":"application/json",
-    "Authorization":"Bearer "+document.getElementById("token").value},body:body?JSON.stringify(body):undefined});
-  const j = await r.json(); document.getElementById("out").textContent = JSON.stringify(j,null,2); return j;}
-// A fresh idempotency key for every new submission: editing the request and proposing again creates a
-// new proposal.  The key exists so a network retry of the same submission cannot create a duplicate.
-async function propose(){ const j = await call("/proposals","POST",{portfolio_id:document.getElementById("pid").value,
-  request:document.getElementById("req").value, idempotency_key:crypto.randomUUID()}); pid=j.proposal_id; }
-async function approve(){ if(pid) await call("/proposals/"+pid+"/approve","POST"); }
+  showError("");
+  const r = await fetch(path, {method, headers: {"Content-Type": "application/json", "Authorization": "Bearer " + $("token").value},
+                               body: body ? JSON.stringify(body) : undefined});
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) { showError(r.status + ": " + (j.detail || r.statusText)); return null; }
+  return j;
+}
+async function showRules(){
+  const j = await call("/portfolios/" + encodeURIComponent($("pid").value) + "/rules", "GET");
+  if (!j) return;
+  $("rules").classList.remove("hidden");
+  $("rules-meta").textContent = j.rule_set_id + ", version " + j.version + ", effective from " + j.effective_from;
+  const rows = j.rules.map(r => [r.rule_id, r.rule_type, JSON.stringify(r.params), r.clause_ref, r.citation || "(clause text unavailable)"]);
+  $("rules-table").replaceChildren(table(["Rule", "Type", "Parameters", "Clause", "Citation"], rows));
+}
+function render(j){
+  if (!j) return;
+  pid = j.proposal_id;
+  $("proposal").classList.remove("hidden");
+  const tone = {ready: "ok", blocked: "bad", failed: "bad", awaiting_approval: "warn"}[j.state] || "warn";
+  $("pstate").replaceChildren(el("span", j.state.replace(/_/g, " "), "pill " + tone));
+  const pin = j.pinned_inputs || {};
+  $("pmeta").textContent = j.proposal_id + " | snapshot " + (pin.snapshot_id || "-") + " | rule set " +
+    (pin.rule_set_id ? pin.rule_set_id + " v" + pin.rule_set_version : "-") + " | risk model " + (pin.risk_model_id || "-");
+  const res = j.result || {}, msgs = $("pmsg"); msgs.replaceChildren();
+  if (j.error) msgs.appendChild(el("div", j.error, "msg bad"));
+  if (res.relaxation) msgs.appendChild(el("div", res.relaxation.message + "  (Basis: " +
+    (res.relaxation.basis === "rounded_and_compliant" ? "rounded trades and final compliance" : "continuous weights only") + ")", "msg"));
+  (res.breaches || []).forEach(b => msgs.appendChild(el("div", "Mandate breach (" + b.clause_ref + "): " + b.message, "msg bad")));
+  (res.warnings || []).forEach(w => msgs.appendChild(el("div", "Warning: " + w, "msg")));
+  block("intent", "Interpreted request (approve before solving)", j.intent ?
+    table(["Field", "Value"], Object.entries(j.intent).filter(([k, v]) => v !== null && !(Array.isArray(v) && !v.length))
+      .map(([k, v]) => [k, Array.isArray(v) ? v.join(", ") : v])) : null);
+  block("narrative", "Summary", res.narrative ? el("p", res.narrative + "  (" + res.narrative_source + ")") : null);
+  block("report", "Before and after", res.report ? table(["Metric", "Unit", "Before", "After"],
+    res.report.map(r => [r.metric, r.unit, r.before, r.after]), [2, 3]) : null);
+  block("trades", "Trade list (rounded to tradable lots)", res.trades ? (res.trades.length ? table(["Bond", "Issuer", "Side", "Par", "Weight change"],
+    res.trades.map(t => [t.bond_id, t.issuer_id, t.side, Number(t.par).toLocaleString(), (100 * t.weight_change).toFixed(2) + "%"]), [3, 4]) : el("p", "No trades.")) : null);
+  block("audit", "Audit trail", (j.audit || []).length ? table(["Time", "User", "Event"],
+    j.audit.map(a => [(a.at || "").replace("T", " ").slice(0, 19) + " UTC", a.user_id || "", a.event])) : null);
+  $("raw").textContent = JSON.stringify(j, null, 2);
+}
+async function propose(){
+  render(await call("/proposals", "POST", {portfolio_id: $("pid").value, request: $("req").value,
+    // A fresh key for every submission: an edited request creates a new proposal.
+    idempotency_key: crypto.randomUUID()}));
+}
+async function approve(){ if (pid) { const j = await call("/proposals/" + pid + "/approve", "POST"); if (j) render(j); else refresh(); } }
+async function resume(){ if (pid) render(await call("/proposals/" + pid + "/retry", "POST")); }
+async function refresh(){ if (pid) { const r = await fetch("/proposals/" + pid, {headers: {"Authorization": "Bearer " + $("token").value}}); if (r.ok) render(await r.json()); } }
 </script></body></html>"""
+
+
+def demo_crash_after_approval():
+    """Demonstration only: interrupt processing once, right after an intent approval is committed.
+    The proposal is left in the approved state; Resume (or the worker, with PostgreSQL) completes it
+    from there with the approval preserved."""
+    from copilot.workflow.state import State
+    fired = {"done": False}
+
+    def hook(state: State) -> bool:
+        if state == State.APPROVED and not fired["done"]:
+            fired["done"] = True
+            return True
+        return False
+    return hook
 
 
 def _default_app() -> FastAPI:
@@ -170,6 +271,7 @@ def _default_app() -> FastAPI:
     from copilot.workflow.store import AuditLog
 
     configure()
+    demo_crash = demo_crash_after_approval() if os.environ.get("COPILOT_DEMO_CRASH_AFTER_APPROVAL") == "1" else None
     if jwks_file := os.environ.get("DEV_JWKS_FILE"):          # local development tokens (see copilot.devtokens)
         with open(jwks_file) as fh:
             verifier = TokenVerifier("https://dev.local/copilot", "dev-client", json.load(fh))
@@ -185,7 +287,7 @@ def _default_app() -> FastAPI:
         from copilot.workflow.store import PostgresProposalStore
         conn = psycopg.connect(config.db_dsn())
         engine = Engine(PostgresRepository(conn), PostgresProposalStore(conn), LiteLLMClient(), AuditLog(conn),
-                        EngineConfig(narrative_client=LiteLLMClient()))
+                        EngineConfig(narrative_client=LiteLLMClient()), crash_after=demo_crash)
         citations = PgClauseIndex(conn, TitanEmbedder(config.AWS_REGION))
         from copilot.compliance.governance import MandateGovernance, PostgresMandateStore
         governance = MandateGovernance(PostgresMandateStore(conn), citations.clauses_for, engine.audit)
@@ -196,7 +298,11 @@ def _default_app() -> FastAPI:
         from copilot.rag.citations import Clause, ClauseIndex, HashingEmbedder
         from copilot.workflow.store import InMemoryProposalStore
         seed = build_seed()
-        engine = Engine(InMemoryRepository(seed), InMemoryProposalStore(), StubClient(), AuditLog())
+        if scenario := os.environ.get("COPILOT_SCENARIO"):        # see copilot.eval.scenarios.DEMO_SCENARIOS
+            from copilot.eval.scenarios import apply_scenario
+            seed = apply_scenario(seed, scenario)
+        engine = Engine(InMemoryRepository(seed), InMemoryProposalStore(), StubClient(), AuditLog(),
+                        crash_after=demo_crash)
         citations = ClauseIndex(HashingEmbedder())
         citations.add([Clause(**m) for m in seed.mandates])
         from copilot.compliance.governance import InMemoryMandateStore, MandateGovernance

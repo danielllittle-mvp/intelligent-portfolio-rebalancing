@@ -70,7 +70,7 @@ def run(live: bool) -> list[tuple[str, str, str, str]]:
             caught, by_schema = caught + 1, by_schema + 1
             continue
         caught += any(i.problem == c["problem"] for i in semantic_check(c["request"], intent))
-    add("Parsing", f"{len(data['valid_but_wrong'])} wrong parses (direction and unit errors) caught", "All",
+    add("Parsing", f"{len(data['valid_but_wrong'])} wrong parses (2 reversed direction, 2 wrong unit, 2 wrong bucket) caught", "All",
         f"{caught}/{len(data['valid_but_wrong'])} ({by_schema} by schema bounds, rest by semantic checks)")
 
     # Rule resolution

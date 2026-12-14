@@ -27,6 +27,11 @@ def rounding_breach(seed: Seed) -> Seed:
             rs = dataclasses.replace(rs, rules=rules)
         tightened.append(rs)
     seed.rule_sets = tightened
+    # The client's amended clause says the same thing as the tightened rule, so the citation shown
+    # beside the rule matches the limit being enforced.
+    for m in seed.mandates:
+        if m["portfolio_id"] == "P1" and m["clause_ref"] == "IPS 4.2":
+            m["body"] = m["body"].replace("more than 3% of assets", "more than 2.9% of assets")
     return seed
 
 
@@ -81,3 +86,25 @@ def unvalued_holding(seed: Seed, portfolio_id: str = "P1") -> str:
     bond_id = max((b for b in held if sectors[b] != "Treasury"), key=held.get)
     seed.analytics_rows = [r for r in seed.analytics_rows if r["bond_id"] != bond_id]
     return bond_id
+
+
+# Scenarios that can be loaded for a live demonstration, by name:
+#   database: python -m copilot.data.seed --scenario rounding_breach
+#   local:    COPILOT_SCENARIO=rounding_breach uvicorn copilot.web.app:app
+DEMO_SCENARIOS = {
+    "rounding_breach": "P1's issuer cap tightened to 2.9% and the pinned issuer traded in $1,000,000 lots; "
+                       "the demonstration request is blocked after lot rounding",
+    "sector_cap": "IPS 4.4 caps Treasuries at 24.5%; the demonstration request is met by different trades",
+    "unvalued_holding": "P1's largest non-Treasury holding has no analytics; every P1 proposal is blocked",
+}
+
+
+def apply_scenario(seed: Seed, name: str) -> Seed:
+    if name == "rounding_breach":
+        return rounding_breach(seed)
+    if name == "sector_cap":
+        return sector_cap(seed)
+    if name == "unvalued_holding":
+        unvalued_holding(seed)
+        return seed
+    raise ValueError(f"Unknown scenario {name!r}; choose one of: {', '.join(DEMO_SCENARIOS)}")

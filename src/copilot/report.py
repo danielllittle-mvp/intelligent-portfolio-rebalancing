@@ -47,10 +47,12 @@ def structured_report(before: dict, after: dict, snapshot_id: str, turnover: flo
     return rows
 
 
-def template_narrative(rows: list[Row], binding: str | None) -> str:
+def template_narrative(rows: list[Row], binding: str | None, blocked: bool = False) -> str:
     r = {row.metric: row for row in rows}
     te, dur = r["Tracking error (annualized)"], r["Duration"]
-    text = (f"The proposal moves duration from {dur.before:.2f} to {dur.after:.2f} years and tracking error "
+    lead = ("Blocked: not tradable as proposed.  The rounded trade list would have moved"
+            if blocked else "The proposal moves")
+    text = (f"{lead} duration from {dur.before:.2f} to {dur.after:.2f} years and tracking error "
             f"from {te.before:.1f} to {te.after:.1f} bps, with one-way turnover of "
             f"{r['One-way turnover'].after:.2f}% of NAV across {int(r['Number of trades'].after)} trades.")
     missed = int(r["Requested targets missed after rounding"].after)
@@ -76,10 +78,11 @@ def validate_narrative(text: str, rows: list[Row], tol: float = 0.051) -> list[s
     return unmatched
 
 
-def narrative(rows: list[Row], binding: str | None, client=None) -> tuple[str, str]:
-    """Return (text, source).  The model sees only derived metrics, so the external route is permitted."""
-    fallback = template_narrative(rows, binding)
-    if client is None:
+def narrative(rows: list[Row], binding: str | None, client=None, blocked: bool = False) -> tuple[str, str]:
+    """Return (text, source).  The model sees only derived metrics, so the external route is permitted.
+    A blocked trade list always gets the template, so no generated text can present it as a proposal."""
+    fallback = template_narrative(rows, binding, blocked)
+    if client is None or blocked:
         return fallback, "template"
     table = "\n".join(f"{row.metric} ({row.unit}): {row.before} -> {row.after}" for row in rows)
     for attempt in range(2):

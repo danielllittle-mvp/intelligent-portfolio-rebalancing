@@ -32,7 +32,7 @@ These results come from `python -m copilot.eval.run_eval` in offline mode: the i
 | Area | Test | Target | Result |
 | --- | --- | --- | --- |
 | Parsing | 24 labeled requests, exact match (stub, not a model) | 90% or better | 24/24 (100%); routes {'local': 24, 'external': 0, 'failed': 0} |
-| Parsing | 6 wrong parses (direction and unit errors) caught | All | 6/6 (1 by schema bounds, rest by semantic checks) |
+| Parsing | 6 wrong parses (2 reversed direction, 2 wrong unit, 2 wrong bucket) caught | All | 6/6 (1 by schema bounds, rest by semantic checks) |
 | Rule resolution | Proposals created past input resolution without an approved rule set | 0 | 0 |
 | Citations | Each rule's source clause in the top 3 (offline hashing embedder) | 100% | 100% |
 | Math | Hand-calculated three-bond fixture (4.80 years, 36.06 bps) | Exact match | Pass |
@@ -52,9 +52,9 @@ These results come from `python -m copilot.eval.run_eval` in offline mode: the i
 | Idempotency | Same request retried with the same key | Same proposal ID | Same |
 | Recovery | Worker killed after approval, then restarted | Resumes, approval kept | Ready |
 | Lineage | Late rating correction; rerun at original known-as-of date | Original reproduced | Reproduced; corrected run's risk report reflects the correction |
-| Load | 20 concurrent requests across two users (in-memory, one process) | p50 and p95; no leaks | p50 2.57s, p95 2.94s; unique IDs; 0 cross-user |
+| Load | 20 concurrent requests across two users (in-memory, one process) | p50 and p95; no leaks | p50 2.48s, p95 2.78s; unique IDs; 0 cross-user |
 
-Web and MCP entitlement boundaries, the Postgres store, and row-level security are covered separately in `tests/` (69 tests, including Postgres contracts when `TEST_DATABASE_URL` is set).
+Web and MCP entitlement boundaries, the Postgres store, and row-level security are covered separately in `tests/` (80 tests, including Postgres contracts when `TEST_DATABASE_URL` is set).
 
 ## Design Decisions
 
@@ -122,6 +122,20 @@ python -m copilot.data.seed                  # synthetic universe, portfolios, r
 python -m copilot.data.seed --with-clauses   # also embeds mandate clauses with Titan (needs AWS credentials)
 TEST_DATABASE_URL=$DATABASE_URL pytest -q    # adds the Postgres and row-level security contracts
 ```
+
+## Running the Demonstration
+
+The page shows the governing rule set with citations, the interpreted request for approval, the before-and-after report, the rounded trade list, any warnings, breaches, or relaxation, and the audit trail.
+
+| Segment | How to run it |
+| --- | --- |
+| Rebalance | Sign in as User A, choose **Show governing rule set**, then **Propose** and **Approve intent** with the default request. |
+| Rounding breach | Start with the scenario loaded: locally `COPILOT_SCENARIO=rounding_breach`, or `python -m copilot.data.seed --scenario rounding_breach` into a fresh database.  The same request is blocked after lot rounding, citing IPS 4.2. |
+| Sector cap | `COPILOT_SCENARIO=sector_cap` (or `--scenario sector_cap`).  IPS 4.4 caps Treasuries at 24.5%; the request is met by different trades. |
+| Boundary | Use User B's token: User A's proposal is refused from the page and from an MCP client. |
+| Recovery | Start with `COPILOT_DEMO_CRASH_AFTER_APPROVAL=1`.  **Approve intent** is interrupted once, right after the approval is saved; **Resume** completes the same proposal.  The audit trail shows the approval once, then the interruption and the resume.  With PostgreSQL, the worker resumes it without the button. |
+
+A scenario changes seeded rows, so the seed script loads it only into an empty database.  The demonstration settings are for local or demo environments and are never set in Terraform.
 
 ## Deployment
 

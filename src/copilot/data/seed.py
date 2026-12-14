@@ -189,15 +189,31 @@ def _json(obj) -> str:
 
 
 if __name__ == "__main__":
+    import argparse
+
     import psycopg
 
     from copilot.config import db_dsn
 
+    ap = argparse.ArgumentParser(description="Load the synthetic seed (optionally a demonstration scenario).")
+    ap.add_argument("--with-clauses", action="store_true", help="embed mandate clauses with Titan and load them")
+    ap.add_argument("--scenario", help="demonstration scenario: rounding_breach, sector_cap, or unvalued_holding")
+    args = ap.parse_args()
+
+    seed = build_seed()
+    if args.scenario:
+        from copilot.eval.scenarios import apply_scenario
+        seed = apply_scenario(seed, args.scenario)
     with psycopg.connect(db_dsn()) as c:
-        seed = build_seed()
+        if args.scenario:
+            with c.cursor() as cur:
+                cur.execute("SELECT count(*) FROM rule_set")
+                if cur.fetchone()[0]:
+                    raise SystemExit("A scenario changes seeded rows, so it must be loaded into a fresh database "
+                                     "(for example: docker compose down -v && docker compose up -d), then reseeded.")
         write_to_postgres(c, seed)
-        print("Seed loaded")
-        if "--with-clauses" in __import__("sys").argv:
+        print(f"Seed loaded{' with scenario ' + args.scenario if args.scenario else ''}")
+        if args.with_clauses:
             from copilot.config import AWS_REGION
             from copilot.rag.citations import Clause, TitanEmbedder, write_clauses
             write_clauses(c, [Clause(**m) for m in seed.mandates], TitanEmbedder(AWS_REGION))

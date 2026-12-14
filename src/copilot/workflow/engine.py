@@ -31,6 +31,10 @@ from copilot.workflow.store import AuditLog, IdempotencyConflict, Proposal, requ
 log = structlog.get_logger()
 
 
+# States a proposal can be left in mid-flow, from which processing continues without a new decision.
+RESUMABLE = {State.REQUESTED, State.INPUTS_RESOLVED, State.APPROVED, State.OPTIMIZED, State.COMPLIANCE_CHECKED}
+
+
 class Crash(Exception):
     """Raised by a test hook to simulate a worker dying between steps."""
 
@@ -79,6 +83,7 @@ class Engine:
         p = self.store.save(p)
         self.audit.record(p.proposal_id, user_id, "intent_approved")
         if self.crash_after(p.state):
+            self.audit.record(p.proposal_id, user_id, "interrupted", after_state=p.state.value)
             raise Crash(f"simulated crash after {p.state.value}")
         return self.run(p.proposal_id)
 
@@ -95,12 +100,18 @@ class Engine:
             p.state, p.error, p.retry_from = advance(p.state, p.retry_from), None, None
             p = self.store.save(p)
             self.audit.record(p.proposal_id, user_id, "retried", resume_from=p.state.value)
+        elif p.state in RESUMABLE:
+            # Interrupted mid-flow (for example, after an approval was committed): continue from the
+            # last committed step.  The approval is not repeated.
+            self.audit.record(p.proposal_id, user_id, "resumed", resume_from=p.state.value, by="retry")
         return self.run(p.proposal_id)
 
     def resume_all(self) -> list[str]:
         """Worker entry point after a restart: continue every proposal that is mid-flow."""
         ids = self.store.resumable()
         for pid in ids:
+            p = self.store.get(pid)
+            self.audit.record(pid, p.requested_by, "resumed", resume_from=p.state.value, by="worker")
             self.run(pid)
         return ids
 
@@ -117,6 +128,7 @@ class Engine:
             p = self.store.save(p)
             bound.info("step", from_state=before.value, to_state=p.state.value)
             if self.crash_after(p.state):
+                self.audit.record(p.proposal_id, p.requested_by, "interrupted", after_state=p.state.value)
                 raise Crash(f"simulated crash after {p.state.value}")
         return p
 
@@ -243,7 +255,7 @@ class Engine:
             return self._block(p, "Infeasible as requested", relaxation=asdict(relax))
         rows = structured_report(res.before, res.after, snap.snapshot_id, res.turnover, res.estimated_cost_bps,
                                  len(res.trades), len(res.warnings))
-        text, source = narrative(rows, None, self.cfg.narrative_client)
+        text, source = narrative(rows, None, self.cfg.narrative_client, blocked=bool(res.breaches))
         p.result = {**p.result, "status": res.status, "trades": [asdict(t) for t in res.trades],
                     "report": [asdict(r) for r in rows], "narrative": text, "narrative_source": source,
                     "breaches": [asdict(b) for b in res.breaches], "warnings": res.warnings,

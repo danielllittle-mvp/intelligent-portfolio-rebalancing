@@ -301,4 +301,4 @@ def test_web_rejects_key_reuse_and_page_issues_a_fresh_key(keys, verifier):
     r2 = client.post("/proposals", json={"portfolio_id": "P1", "request": "Shorten duration by 0.25 years",
                                          "idempotency_key": "page-1"}, headers=a)
     assert r1.status_code == 200 and r2.status_code == 409
-    assert "const key" not in INDEX_HTML and "idempotency_key:crypto.randomUUID()" in INDEX_HTML
+    assert "const key" not in INDEX_HTML and "idempotency_key: crypto.randomUUID()" in INDEX_HTML

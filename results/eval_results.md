@@ -1,7 +1,7 @@
 | Area | Test | Target | Result |
 | --- | --- | --- | --- |
 | Parsing | 24 labeled requests, exact match (stub, not a model) | 90% or better | 24/24 (100%); routes {'local': 24, 'external': 0, 'failed': 0} |
-| Parsing | 6 wrong parses (direction and unit errors) caught | All | 6/6 (1 by schema bounds, rest by semantic checks) |
+| Parsing | 6 wrong parses (2 reversed direction, 2 wrong unit, 2 wrong bucket) caught | All | 6/6 (1 by schema bounds, rest by semantic checks) |
 | Rule resolution | Proposals created past input resolution without an approved rule set | 0 | 0 |
 | Citations | Each rule's source clause in the top 3 (offline hashing embedder) | 100% | 100% |
 | Math | Hand-calculated three-bond fixture (4.80 years, 36.06 bps) | Exact match | Pass |
@@ -21,4 +21,4 @@
 | Idempotency | Same request retried with the same key | Same proposal ID | Same |
 | Recovery | Worker killed after approval, then restarted | Resumes, approval kept | Ready |
 | Lineage | Late rating correction; rerun at original known-as-of date | Original reproduced | Reproduced; corrected run's risk report reflects the correction |
-| Load | 20 concurrent requests across two users (in-memory, one process) | p50 and p95; no leaks | p50 2.57s, p95 2.94s; unique IDs; 0 cross-user |
+| Load | 20 concurrent requests across two users (in-memory, one process) | p50 and p95; no leaks | p50 2.48s, p95 2.78s; unique IDs; 0 cross-user |
