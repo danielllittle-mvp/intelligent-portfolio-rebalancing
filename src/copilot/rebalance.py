@@ -31,7 +31,7 @@ class Trade:
 
 @dataclass
 class RebalanceResult:
-    status: str                              # ready | blocked | infeasible
+    status: str                              # ready | blocked | infeasible | solver_error
     solver_status: str
     before: dict = field(default_factory=dict)
     after: dict = field(default_factory=dict)
@@ -95,7 +95,8 @@ def rebalance(snap: Snapshot, rule_set: RuleSet, targets: Targets, model: RiskMo
                       cost_aversion=cost_aversion, cash_buffer=cash_buffer)
     sol = solve(problem, targets, rule_set)
     if sol.weights is None:
-        return RebalanceResult("infeasible", sol.status, before=before)
+        # Infeasible is a finding about the request; anything else is the solver failing to answer.
+        return RebalanceResult("infeasible" if sol.infeasible else "solver_error", sol.status, before=before)
 
     rounded = round_to_lots(sol.weights, v.nav, v.prices, v.lot_sizes)
     cash = 1.0 - float(rounded.sum())

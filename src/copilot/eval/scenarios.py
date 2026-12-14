@@ -68,3 +68,16 @@ def sector_cap(seed: Seed) -> Seed:
                                       "body": "Obligations of the U.S. Treasury shall not exceed 24.5% of the "
                                               "Account's assets."}]
     return seed
+
+
+def unvalued_holding(seed: Seed, portfolio_id: str = "P1") -> str:
+    """Remove every analytics record for P1's largest non-Treasury holding, so the position is held
+    but cannot be valued.  Returns the bond ID."""
+    held = {}
+    for r in seed.holdings_rows:
+        if r["portfolio_id"] == portfolio_id:
+            held[r["bond_id"]] = held.get(r["bond_id"], 0.0) + r["par_amount"]
+    sectors = {b["bond_id"]: b["sector"] for b in seed.bonds}
+    bond_id = max((b for b in held if sectors[b] != "Treasury"), key=held.get)
+    seed.analytics_rows = [r for r in seed.analytics_rows if r["bond_id"] != bond_id]
+    return bond_id

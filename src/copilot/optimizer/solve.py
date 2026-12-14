@@ -55,10 +55,24 @@ class Targets:
     max_te_bps: float | None = None            # annualized, bps
 
 
+# Statuses that mean "no portfolio satisfies these constraints" (an economic finding).  Any other
+# status without a solution (solver_error, unbounded, user_limit, ...) is a solver failure and must
+# never be reported to the portfolio manager as infeasibility.
+INFEASIBLE_STATUSES = frozenset({cp.INFEASIBLE, cp.INFEASIBLE_INACCURATE})
+
+
 @dataclass
 class Solution:
     status: str
     weights: np.ndarray | None
+
+    @property
+    def infeasible(self) -> bool:
+        return self.weights is None and self.status in INFEASIBLE_STATUSES
+
+    @property
+    def failed(self) -> bool:
+        return self.weights is None and self.status not in INFEASIBLE_STATUSES
 
 
 def rating_band(rating: str) -> str:

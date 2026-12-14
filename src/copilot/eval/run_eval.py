@@ -142,14 +142,16 @@ def run(live: bool) -> list[tuple[str, str, str, str]]:
 
     from copilot.compliance.governance import GovernanceError, InMemoryMandateStore, MandateGovernance
     gseed = build_seed()
-    gseed.mandates.append({"portfolio_id": "P1", "clause_ref": "IPS 4.4",
-                           "body": "Obligations of the U.S. Treasury shall not exceed 24.5% of the Account's assets."})
+    gseed.mandates += [{"portfolio_id": "P1", "clause_ref": "IPS 4.4",
+                        "body": "Obligations of the U.S. Treasury shall not exceed 24.5% of the Account's assets."},
+                       {"portfolio_id": "P1", "clause_ref": "IPS 4.6", "body": "Derivatives are prohibited."}]
     gov = MandateGovernance(InMemoryMandateStore(gseed),
                             lambda pid: [Clause(**m) for m in gseed.mandates if m["portfolio_id"] == pid],
                             AuditLog(), now=lambda: _datetime(2026, 12, 13, tzinfo=_UTC))
     draft = gov.draft("user-a", "P1", _date(2026, 12, 15))
     drafted, open_at_draft = len(draft.rule_set.rules), list(draft.open_clauses)
     refusals = []
+    derivatives_open = "IPS 4.6" in draft.open_clauses
     for actor, label in (("user-c", "incomplete"), ("user-a", "not a reviewer")):
         try:
             gov.approve(actor, draft.rule_set.rule_set_id)
@@ -159,6 +161,14 @@ def run(live: bool) -> list[tuple[str, str, str, str]]:
     excl = next(r for r in draft.rule_set.rules if r.rule_type == "exclusion")
     gov.set_params("user-c", rsid, excl.rule_id, {"bond_ids": ["SYN00013"]})
     gov.add_rule("user-c", rsid, "sector_max", {"sector": "Treasury", "max_weight": 0.245}, "IPS 4.4")
+    for ref, why in (("IPS 2.1", "Objective, not a limit"), ("IPS 6.1", "Reporting obligation, not a limit")):
+        gov.dismiss_clause("user-c", rsid, ref, why)
+    try:                                               # derivatives clause still undecided
+        gov.approve("user-c", rsid)
+        refusals.append("UNDECIDED CLAUSE ALLOWED")
+    except GovernanceError:
+        refusals.append("undecided clause")
+    gov.dismiss_clause("user-c", rsid, "IPS 4.6", "Eligible universe holds cash bonds only")
     approved = gov.approve("user-c", rsid)
     own = gov.draft("user-c", "P1", _date(2026, 12, 20))
     try:
@@ -167,11 +177,18 @@ def run(live: bool) -> list[tuple[str, str, str, str]]:
     except GovernanceError:
         refusals.append("self-approval")
     governing = resolve_rule_set(gseed.rule_sets, "P1", _date(2026, 12, 20)).rule_set_id
-    add("Mandate onboarding", f"Draft from policy text ({drafted} rules drafted; {', '.join(open_at_draft)} "
-        "sent to review), complete, approve by a second person",
-        "Refused until complete and four-eyes; then governs",
+    add("Mandate onboarding", f"Draft from policy text ({drafted} rules drafted; {len(open_at_draft)} clauses open, "
+        f"including \"Derivatives are prohibited\": {'yes' if derivatives_open else 'NO'}); complete; approve",
+        "Every clause decided; four-eyes; then governs",
         f"Refused: {', '.join(refusals)}; approved {approved.rule_set.rule_set_id} by "
         f"{approved.approved_by} (drafted by {approved.created_by}); governs 2026-12-20: {governing}")
+
+    # Valuation: a held position with no analytics stops the proposal
+    vseed = build_seed()
+    missing_bond = scenarios.unvalued_holding(vseed)
+    p = engine(vseed, client).submit("user-a", "P1", scenarios.DEMO_REQUEST, "val", AS_OF, RECORDED_AT)
+    add("Valuation", "A held position has no analytics record", "Blocked, position named",
+        f"{p.state.value.capitalize()}{', names ' + missing_bond if missing_bond in (p.error or '') else ''}")
 
     # Idempotency scoped to the caller and bound to the request
     e = engine(parser=client)
@@ -191,15 +208,24 @@ def run(live: bool) -> list[tuple[str, str, str, str]]:
     infeasible = ["Shorten duration by 1.0 years and keep turnover under 3%",
                   "Shorten duration by 0.8 years and keep turnover under 2%",
                   "Lengthen duration by 0.6 years and keep turnover under 1%"]
-    confirmed = 0
+    confirmed = on_rounded = 0
     for i, req in enumerate(infeasible):
         e = engine(parser=client)
         p = e.approve("user-a", e.submit("user-a", "P1", req, f"inf{i}", AS_OF, RECORDED_AT).proposal_id)
         relax = p.result.get("relaxation")
         if p.state == State.BLOCKED and relax:
             confirmed += 1
-    add("Infeasibility", f"{len(infeasible)} infeasible requests; tested turnover relaxation re-solves",
-        "Every time", f"{confirmed}/{len(infeasible)}")
+            on_rounded += relax["basis"] == "rounded_and_compliant"
+    add("Infeasibility", f"{len(infeasible)} infeasible requests; turnover relaxation found, then re-run through "
+        "lot rounding and final compliance", "Every time",
+        f"{confirmed}/{len(infeasible)} relaxations found; {on_rounded}/{confirmed} pass on rounded trades")
+    e = engine(scenarios.rounding_breach(build_seed()), client)
+    p = e.approve("user-a", e.submit("user-a", "P1", "Shorten duration by 0.8 years and keep turnover under 2%",
+                                     "inf-round", AS_OF, RECORDED_AT).proposal_id)
+    basis = (p.result.get("relaxation") or {}).get("basis")
+    add("Relaxation claims", "Relaxation whose rounded trades breach the issuer cap ($1,000,000 lots, 2.9% cap)",
+        "Labeled continuous only", f"Basis: {basis}; "
+        f"{'reasons listed' if 'does not pass' in (p.result.get('relaxation') or {}).get('message', '') else 'NO REASONS'}")
 
     # Minimum change: requests do exactly what they ask, and nothing else
     e = engine(parser=client)

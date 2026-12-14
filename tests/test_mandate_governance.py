@@ -27,13 +27,19 @@ def governance(seed, store=None):
     return MandateGovernance(store or InMemoryMandateStore(seed), clauses, audit, now=lambda: TODAY), audit
 
 
-def complete_p1_draft(gov):
+NOT_LIMITS = {"IPS 2.1": "Statement of objective, not an investment limit",
+              "IPS 6.1": "Reporting obligation, not an investment limit"}
+
+
+def complete_p1_draft(gov, start=START):
     """User A (portfolio manager) drafts; user C (compliance reviewer) completes the draft."""
-    draft = gov.draft("user-a", "P1", START)
+    draft = gov.draft("user-a", "P1", start)
+    rsid = draft.rule_set.rule_set_id
     exclusion = next(r for r in draft.rule_set.rules if r.rule_type == "exclusion")
-    gov.set_params("user-c", draft.rule_set.rule_set_id, exclusion.rule_id, {"bond_ids": ["SYN00013", "SYN00042"]})
-    return gov.add_rule("user-c", draft.rule_set.rule_set_id, "sector_max",
-                        {"sector": "Treasury", "max_weight": 0.245}, "IPS 4.4")
+    gov.set_params("user-c", rsid, exclusion.rule_id, {"bond_ids": ["SYN00013", "SYN00042"]})
+    for ref, reason in NOT_LIMITS.items():
+        gov.dismiss_clause("user-c", rsid, ref, reason)
+    return gov.add_rule("user-c", rsid, "sector_max", {"sector": "Treasury", "max_weight": 0.245}, "IPS 4.4")
 
 
 def test_draft_lists_what_the_text_cannot_supply(seed):
@@ -43,10 +49,12 @@ def test_draft_lists_what_the_text_cannot_supply(seed):
     rs = draft.rule_set
     assert rs.status == "draft" and rs.version == 3 and rs.rule_set_id == "RS-P1-v3"
     assert {r.rule_type for r in rs.rules} == {"issuer_max", "ig_min", "exclusion", "duration_band"}
-    assert draft.open_clauses == ("IPS 4.4",)                  # Treasury cap has no extractor: manual review
-    problems = draft.view()["problems"]
+    # Every clause no extractor implemented needs a decision: the objective, the reporting clause,
+    # and the Treasury cap (which has no extractor).
+    assert draft.open_clauses == ("IPS 2.1", "IPS 6.1", "IPS 4.4")
+    problems = gov.view(draft)["problems"]
     assert any("restricted list is empty" in p for p in problems)
-    assert any("IPS 4.4" in p for p in problems)
+    assert any("IPS 2.1, IPS 6.1, IPS 4.4" in p for p in problems)
     # A draft never governs proposals: resolution still returns the approved version.
     assert resolve_rule_set(seed.rule_sets, "P1", date(2026, 12, 20)).rule_set_id == "RS-P1-v1"
     assert audit.events[-1]["event"] == "rule_set_drafted"
@@ -56,7 +64,8 @@ def test_end_to_end_approval_by_a_second_person(seed):
     seed.mandates.append(TREASURY_CLAUSE)
     gov, audit = governance(seed)
     ready = complete_p1_draft(gov)
-    assert ready.open_clauses == () and ready.view()["problems"] == []
+    assert ready.open_clauses == () and gov.view(ready)["problems"] == []
+    assert {d["clause_ref"] for d in gov.view(ready)["dismissed_clauses"]} == {"IPS 2.1", "IPS 6.1"}
 
     approved = gov.approve("user-c", ready.rule_set.rule_set_id)
     assert approved.rule_set.status == "approved" and approved.approved_by == "user-c"
@@ -70,7 +79,8 @@ def test_end_to_end_approval_by_a_second_person(seed):
     # The runtime sees the approved rules through the ordinary repository.
     rs = resolve_rule_set(InMemoryRepository(seed).rule_sets("user-a", "P1"), "P1", date(2026, 12, 20))
     assert any(r.rule_type == "sector_max" and r.clause_ref == "IPS 4.4" for r in rs.rules)
-    assert [e["event"] for e in audit.events] == ["rule_set_drafted", "rule_edited", "rule_added", "rule_set_approved"]
+    assert [e["event"] for e in audit.events] == ["rule_set_drafted", "rule_edited", "clause_dismissed",
+                                                  "clause_dismissed", "rule_added", "rule_set_approved"]
 
 
 def test_creator_cannot_approve_their_own_draft(seed):
@@ -79,7 +89,8 @@ def test_creator_cannot_approve_their_own_draft(seed):
     draft = gov.draft("user-c", "P1", START)                  # the reviewer drafts this one herself
     exclusion = next(r for r in draft.rule_set.rules if r.rule_type == "exclusion")
     gov.set_params("user-c", draft.rule_set.rule_set_id, exclusion.rule_id, {"bond_ids": ["SYN00013"]})
-    gov.dismiss_clause("user-c", draft.rule_set.rule_set_id, "IPS 4.4", "Covered by a separate side letter")
+    for ref, reason in {**NOT_LIMITS, "IPS 4.4": "Covered by a separate side letter"}.items():
+        gov.dismiss_clause("user-c", draft.rule_set.rule_set_id, ref, reason)
     with pytest.raises(GovernanceError, match="Four-eyes"):
         gov.approve("user-c", draft.rule_set.rule_set_id)
 
@@ -103,6 +114,49 @@ def test_incomplete_draft_cannot_be_approved(seed):
     with pytest.raises(GovernanceError, match="restricted list is empty") as err:
         gov.approve("user-c", draft.rule_set.rule_set_id)
     assert "IPS 4.4" in str(err.value)
+
+
+def test_a_restriction_with_no_extractor_cannot_be_skipped(seed):
+    """\"Derivatives are prohibited\" matches no extractor and contains no number.  It must still be
+    decided by a person before approval, and the decision is recorded."""
+    seed.mandates += [TREASURY_CLAUSE,
+                      {"portfolio_id": "P1", "clause_ref": "IPS 4.6", "body": "Derivatives are prohibited."}]
+    gov, _ = governance(seed)
+    ready = complete_p1_draft(gov)
+    rsid = ready.rule_set.rule_set_id
+    assert ready.open_clauses == ("IPS 4.6",)
+    with pytest.raises(GovernanceError, match="no recorded disposition: IPS 4.6"):
+        gov.approve("user-c", rsid)
+    gov.dismiss_clause("user-c", rsid, "IPS 4.6",
+                       "Eligible universe contains cash bonds only; derivatives cannot be proposed")
+    approved = gov.approve("user-c", rsid)
+    assert ("IPS 4.6", "Eligible universe contains cash bonds only; derivatives cannot be proposed",
+            "user-c") in approved.dismissed
+
+
+def test_citations_are_verified_against_the_mandate(seed):
+    seed.mandates.append(TREASURY_CLAUSE)
+    gov, _ = governance(seed)
+    draft = gov.draft("user-a", "P1", START)
+    with pytest.raises(GovernanceError, match="IPS 9.9 is not in P1's mandate"):
+        gov.add_rule("user-c", draft.rule_set.rule_set_id, "sector_max",
+                     {"sector": "Energy", "max_weight": 0.2}, "IPS 9.9")
+    # A clause removed from the mandate after drafting is caught at approval time.
+    ready = complete_p1_draft(gov, start=date(2026, 12, 16))
+    seed.mandates[:] = [m for m in seed.mandates if m["clause_ref"] != "IPS 4.4"]
+    with pytest.raises(GovernanceError, match="cites IPS 4.4, which is not in P1's mandate"):
+        gov.approve("user-c", ready.rule_set.rule_set_id)
+
+
+def test_a_clause_added_after_drafting_needs_a_disposition(seed):
+    seed.mandates.append(TREASURY_CLAUSE)
+    gov, _ = governance(seed)
+    ready = complete_p1_draft(gov)
+    seed.mandates.append({"portfolio_id": "P1", "clause_ref": "IPS 4.7",
+                          "body": "The Account shall not invest in securities denominated in currencies other "
+                                  "than U.S. dollars."})
+    with pytest.raises(GovernanceError, match="no recorded disposition: IPS 4.7"):
+        gov.approve("user-c", ready.rule_set.rule_set_id)
 
 
 def test_approved_and_rejected_rule_sets_are_final(seed):
@@ -218,13 +272,16 @@ def test_web_governance_endpoints(seed):
 
     draft = client.post("/portfolios/P1/rule-sets", json={"effective_from": "2026-12-15"}, headers=h["user-a"]).json()
     rsid = draft["rule_set_id"]
-    assert draft["status"] == "draft" and draft["open_clauses"] == ["IPS 4.4"] and draft["problems"]
+    assert draft["status"] == "draft" and draft["open_clauses"] == ["IPS 2.1", "IPS 6.1", "IPS 4.4"]
+    assert draft["problems"]
     assert client.get(f"/rule-sets/{rsid}", headers=h["user-b"]).status_code == 403    # no access to P1
     assert client.post(f"/rule-sets/{rsid}/approve", headers=h["user-c"]).status_code == 409   # incomplete
 
     exclusion = next(r for r in draft["rules"] if r["rule_type"] == "exclusion")
     client.patch(f"/rule-sets/{rsid}/rules/{exclusion['rule_id']}", json={"params": {"bond_ids": ["SYN00013"]}},
                  headers=h["user-c"])
+    for ref, reason in NOT_LIMITS.items():
+        client.post(f"/rule-sets/{rsid}/clauses/{ref}/dismiss", json={"reason": reason}, headers=h["user-c"])
     ready = client.post(f"/rule-sets/{rsid}/rules", json={"rule_type": "sector_max", "clause_ref": "IPS 4.4",
                         "params": {"sector": "Treasury", "max_weight": 0.245}}, headers=h["user-c"]).json()
     assert ready["problems"] == []

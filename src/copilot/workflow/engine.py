@@ -16,11 +16,12 @@ import structlog
 from copilot import config
 from copilot.compliance.rules import RuleSetUnresolved, resolve_rule_set
 from copilot.data.repository import NotEntitled, Repository
-from copilot.optimizer.relax import find_relaxation, mandate_conflicts
+from copilot.optimizer.relax import Relaxation, SolverFailure, axis_name, find_relaxation, mandate_conflicts
+from copilot.optimizer.relax import label as relax_label
 from copilot.optimizer.solve import Problem
 from copilot.parsing.intent import Intent
 from copilot.parsing.llm_parse import PROMPT_VERSION, ModelClient, intent_to_targets, parse_request
-from copilot.portfolio import vectors
+from copilot.portfolio import UnvaluedPositions, reconcile, vectors
 from copilot.rebalance import CASH_BUFFER, one_way_costs, rebalance
 from copilot.report import narrative, structured_report
 from copilot.risk import model as risk
@@ -124,6 +125,32 @@ class Engine:
         return self.repo.snapshot(p.requested_by, p.portfolio_id, date.fromisoformat(pin["as_of"]),
                                   datetime.fromisoformat(pin["known_as_of"]))
 
+    def _solver_failed(self, p: Proposal, status: str) -> Proposal:
+        """The solver returned no answer.  That says nothing about whether the request is feasible, so
+        the proposal fails recoverably (retry re-runs the optimization) instead of being blocked."""
+        p.state, p.retry_from = advance(p.state, State.FAILED), State.APPROVED
+        p.error = (f"The optimizer returned no solution (solver status {status!r}).  This is a solver failure, not "
+                   "a finding that the request is infeasible; retry the proposal.")
+        self.audit.record(p.proposal_id, p.requested_by, "failed", error=p.error, solver_status=status)
+        return p
+
+    @staticmethod
+    def _validate_relaxation(snap, rs, targets, model, relax: Relaxation) -> Relaxation:
+        """Re-run the full rebalance (rounding, final compliance, target checks) with the relaxed limit.
+        Only a pass upgrades the claim from continuous feasibility to the rounded, compliant trade list."""
+        res = rebalance(snap, rs, replace(targets, **{relax.axis: relax.tested_value}), model)
+        name, shown = axis_name(relax.axis), relax_label(relax.axis, relax.tested_value)
+        asked = relax_label(relax.axis, relax.requested)
+        if res.status == "ready" and not res.warnings:
+            return replace(relax, basis="rounded_and_compliant", message=(
+                f"The request is not feasible with {name} at {asked}.  Raising {name} to {shown} meets every other "
+                "target after lot rounding and the final compliance check, with all mandate rules unchanged."))
+        issues = [b.message for b in res.breaches] + res.warnings
+        detail = "; ".join(issues) if issues else f"the rebalance ended as {res.status}"
+        return replace(relax, basis="continuous", message=(
+            f"The request is not feasible with {name} at {asked}.  Raising {name} to {shown} makes the continuous "
+            f"solution feasible with all mandate rules unchanged, but after lot rounding it does not pass: {detail}."))
+
     def _block(self, p: Proposal, reason: str, **detail) -> Proposal:
         p.state, p.error = advance(p.state, State.BLOCKED), reason
         p.result = {**p.result, "blocked_reason": reason, **detail}
@@ -136,6 +163,12 @@ class Engine:
         if as_of - snap.snapshot_date > timedelta(days=self.cfg.snapshot_max_age_days):
             return self._block(p, f"Holdings snapshot {snap.snapshot_date} is older than "
                                   f"{self.cfg.snapshot_max_age_days} days")
+        unvalued_held, unvalued_bench = reconcile(snap)
+        if unvalued_held or unvalued_bench:
+            # A position with no analytics would silently drop out of NAV, risk, and every mandate
+            # percentage, so the proposal stops here rather than solving on a partial portfolio.
+            return self._block(p, str(UnvaluedPositions(unvalued_held, unvalued_bench)),
+                               unvalued_held=unvalued_held[:50], unvalued_benchmark=unvalued_bench[:50])
         missing = [b["bond_id"] for b in snap.bonds if b["bond_id"] in snap.par
                    and (b.get("eff_duration") is None or not b.get("rating"))]
         if missing:
@@ -189,6 +222,8 @@ class Engine:
         model = risk.build(snap.bonds)
         targets = intent_to_targets(Intent(**p.intent))
         res = rebalance(snap, rs, targets, model)
+        if res.status == "solver_error":
+            return self._solver_failed(p, res.solver_status)
         if res.status == "infeasible":
             v = vectors(snap)
             problem = Problem(model.sigma, v.benchmark, v.current, v.durations, one_way_costs(v.bonds), v.bonds,
@@ -196,10 +231,15 @@ class Engine:
             conflicts = mandate_conflicts(problem, targets, rs)
             if conflicts:
                 return self._block(p, "Not permitted by the mandate: " + "  ".join(conflicts), relaxation=None)
-            relax = find_relaxation(problem, targets, rs)
+            try:
+                relax = find_relaxation(problem, targets, rs)
+            except SolverFailure as exc:
+                return self._block(p, "Infeasible as requested.  The relaxation search stopped on a solver failure, "
+                                      f"so no relaxation is offered ({exc})", relaxation=None)
             if relax is None:
                 return self._block(p, "Infeasible as requested: no tested relaxation of turnover or tracking error "
                                       "meets the request with mandate rules unchanged", relaxation=None)
+            relax = self._validate_relaxation(snap, rs, targets, model, relax)
             return self._block(p, "Infeasible as requested", relaxation=asdict(relax))
         rows = structured_report(res.before, res.after, snap.snapshot_id, res.turnover, res.estimated_cost_bps,
                                  len(res.trades), len(res.warnings))

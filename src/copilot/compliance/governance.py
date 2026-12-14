@@ -3,15 +3,19 @@ govern any proposal.
 
 Lifecycle
 ---------
-1. Draft.  Rules are drafted from the portfolio's mandate clauses (copilot.rag.onboarding).  Clauses
-   that look like limits but match no extractor are listed as open clauses for manual review.  A
+1. Draft.  Rules are drafted from the portfolio's mandate clauses (copilot.rag.onboarding).  Every
+   clause that no drafted rule implements is open: the extractors cover only some limit types, so a
+   clause such as "Derivatives are prohibited" must be decided by a person, never skipped.  A
    portfolio manager entitled to the portfolio, or a mandate reviewer, may draft.
 2. Complete.  The creator or a reviewer fills in what the text cannot supply (for example the
-   client's restricted list), adds rules for open clauses, or dismisses an open clause with a reason
-   when it is not a limit.  Drafts never reach the runtime: only approved rule sets are resolved.
+   client's restricted list), adds a rule for an open clause, or dismisses it with a recorded reason
+   (for example, a statement of objective, or a restriction enforced outside the optimizer).
+   Drafts never reach the runtime: only approved rule sets are resolved.
 3. Approve or reject.  Only a mandate reviewer for the portfolio may decide, and never the person
-   who created the draft (four-eyes).  Approval requires every rule to be complete and cited and no
-   open clauses to remain, and it may not be retroactive.  On approval the version in force on the
+   who created the draft (four-eyes).  Approval is checked against the portfolio's mandate as it
+   stands at that moment: every clause must have a recorded disposition (implemented by a rule, or
+   dismissed with a reason), every rule must cite a clause that exists in that mandate, and every
+   rule must be complete.  Approval may not be retroactive.  On approval the version in force on the
    new start date is closed on that date, and the new version ends where any later approved version
    begins, so exactly one approved rule set applies on every date.
 
@@ -47,25 +51,41 @@ class RuleSetRecord:
     approved_at: datetime | None = None
     open_clauses: tuple[str, ...] = ()
     decision_note: str | None = None
+    dismissed: tuple[tuple[str, str, str], ...] = ()   # (clause_ref, reason, user_id)
 
-    def view(self) -> dict:
+    def view(self, problems: list[str] | None = None) -> dict:
         rs = self.rule_set
         return {"rule_set_id": rs.rule_set_id, "portfolio_id": rs.portfolio_id, "version": rs.version,
                 "status": rs.status, "effective_from": str(rs.effective_from), "effective_to": str(rs.effective_to),
                 "rules": [asdict(r) for r in rs.rules], "open_clauses": list(self.open_clauses),
                 "created_by": self.created_by, "created_at": str(self.created_at),
                 "approved_by": self.approved_by, "approved_at": str(self.approved_at) if self.approved_at else None,
-                "decision_note": self.decision_note, "problems": approval_problems(self)}
+                "decision_note": self.decision_note,
+                "dismissed_clauses": [{"clause_ref": c, "reason": r, "by": u} for c, r, u in self.dismissed],
+                "problems": problems if problems is not None else []}
 
 
-def approval_problems(rec: RuleSetRecord) -> list[str]:
-    """Everything that stops this draft from being approved (empty list means it is ready)."""
+def approval_problems(rec: RuleSetRecord, mandate: list[Clause]) -> list[str]:
+    """Everything that stops this draft from being approved (empty list means it is ready).
+
+    mandate is the portfolio's clause list at the time of the check, so a clause added after the
+    draft was created is caught too."""
     out = []
+    refs = [c.clause_ref for c in mandate]
+    if not mandate:
+        out.append("The portfolio has no mandate clauses on record; nothing can be approved against it")
     if not rec.rule_set.rules:
         out.append("The rule set has no rules")
-    if rec.open_clauses:
-        out.append(f"Clauses awaiting review: {', '.join(rec.open_clauses)} (add a rule or dismiss each with a reason)")
+    implemented = {r.clause_ref for r in rec.rule_set.rules}
+    dismissed = {c for c, _, _ in rec.dismissed}
+    undecided = [ref for ref in refs if ref not in implemented and ref not in dismissed]
+    if undecided:
+        out.append(f"Clauses with no recorded disposition: {', '.join(undecided)} (add a rule that implements each, "
+                   "or dismiss it with a reason)")
     for rule in rec.rule_set.rules:
+        if rule.clause_ref and rule.clause_ref not in refs:
+            out.append(f"{rule.rule_id} cites {rule.clause_ref}, which is not in "
+                       f"{rec.rule_set.portfolio_id}'s mandate")
         out.extend(validate_rule(rule))
     return out
 
@@ -80,7 +100,10 @@ class MandateGovernance:
         if not self.store.can_draft(user_id, portfolio_id):
             raise NotEntitled(f"{user_id} may not draft mandate rules for {portfolio_id}")
         self._not_retroactive(effective_from)
-        drafts, review = draft_rules(self.clauses(portfolio_id))
+        mandate = self.clauses(portfolio_id)
+        if not mandate:
+            raise GovernanceError(f"{portfolio_id} has no mandate clauses on record to draft from")
+        drafts, _ = draft_rules(mandate)
         existing = self.store.records(user_id, portfolio_id)
         version = max((r.rule_set.version for r in existing), default=0) + 1
         rules = tuple(Rule(f"{portfolio_id}-v{version}-R{i}", d.rule_type, dict(d.params), d.clause_ref)
@@ -88,7 +111,9 @@ class MandateGovernance:
         rec = RuleSetRecord(RuleSet(f"RS-{portfolio_id}-v{version}", portfolio_id, version, effective_from,
                                     FAR_FUTURE, "draft", rules),
                             created_by=user_id, created_at=self.now(),
-                            open_clauses=tuple(c.clause_ref for c in review))
+                            # Every clause no drafted rule implements needs a person's decision.
+                            open_clauses=tuple(c.clause_ref for c in mandate
+                                               if c.clause_ref not in {d.clause_ref for d in drafts}))
         self.store.create(user_id, rec)
         self._audit(user_id, "rule_set_drafted", rec, rules=len(rules), open_clauses=list(rec.open_clauses))
         return rec
@@ -111,6 +136,9 @@ class MandateGovernance:
         if rule_type not in RULE_TYPES:
             raise GovernanceError(f"Unsupported rule type {rule_type!r}; supported: {', '.join(RULE_TYPES)}")
         rs = rec.rule_set
+        if clause_ref not in {c.clause_ref for c in self.clauses(rs.portfolio_id)}:
+            raise GovernanceError(f"{clause_ref} is not in {rs.portfolio_id}'s mandate; every rule must cite a clause "
+                                  "that exists")
         rule = Rule(f"{rs.portfolio_id}-v{rs.version}-R{len(rs.rules) + 1}", rule_type, dict(params), clause_ref)
         rec = replace(rec, rule_set=replace(rs, rules=(*rs.rules, rule)),
                       open_clauses=tuple(c for c in rec.open_clauses if c != clause_ref))
@@ -124,7 +152,8 @@ class MandateGovernance:
             raise GovernanceError(f"{clause_ref} is not awaiting review on {rule_set_id}")
         if not reason.strip():
             raise GovernanceError("A reason is required to dismiss a clause")
-        rec = replace(rec, open_clauses=tuple(c for c in rec.open_clauses if c != clause_ref))
+        rec = replace(rec, open_clauses=tuple(c for c in rec.open_clauses if c != clause_ref),
+                      dismissed=(*rec.dismissed, (clause_ref, reason, user_id)))
         self.store.save(user_id, rec)
         self._audit(user_id, "clause_dismissed", rec, clause_ref=clause_ref, reason=reason)
         return rec
@@ -139,7 +168,7 @@ class MandateGovernance:
             raise GovernanceError(f"{rule_set_id} is {rs.status}; only a draft can be approved")
         if user_id == rec.created_by:
             raise GovernanceError(f"Four-eyes rule: {user_id} created {rule_set_id} and cannot approve it")
-        if problems := approval_problems(rec):
+        if problems := self.problems(rec):
             raise GovernanceError("Not ready for approval: " + "  ".join(problems))
         self._not_retroactive(rs.effective_from)
 
@@ -174,6 +203,15 @@ class MandateGovernance:
 
     def get(self, user_id: str, rule_set_id: str) -> RuleSetRecord:
         return self._get(user_id, rule_set_id)
+
+    def problems(self, rec: RuleSetRecord) -> list[str]:
+        """Approval blockers, checked against the portfolio's mandate as it stands now."""
+        if rec.rule_set.status != "draft":
+            return []
+        return approval_problems(rec, self.clauses(rec.rule_set.portfolio_id))
+
+    def view(self, rec: RuleSetRecord) -> dict:
+        return rec.view(self.problems(rec))
 
     # ---- helpers -------------------------------------------------------------------------------
     def _get(self, user_id: str, rule_set_id: str) -> RuleSetRecord:
@@ -252,7 +290,7 @@ class PostgresMandateStore:
     triggers in migration 006 apply to every change."""
 
     COLS = ("rule_set_id", "portfolio_id", "version", "effective_from", "effective_to", "status", "approved_by",
-            "created_by", "created_at", "approved_at", "open_clauses", "decision_note")
+            "created_by", "created_at", "approved_at", "open_clauses", "decision_note", "dismissed_clauses")
 
     def __init__(self, conn) -> None:
         self.conn = conn
@@ -294,7 +332,8 @@ class PostgresMandateStore:
             rs = RuleSet(h["rule_set_id"], h["portfolio_id"], h["version"], h["effective_from"], h["effective_to"],
                          h["status"], rules)
             out.append(RuleSetRecord(rs, h["created_by"], h["created_at"], h["approved_by"], h["approved_at"],
-                                     tuple(h["open_clauses"] or ()), h["decision_note"]))
+                                     tuple(h["open_clauses"] or ()), h["decision_note"],
+                                     tuple(tuple(d) for d in (h["dismissed_clauses"] or ()))))
         return out
 
     def records(self, user_id: str, portfolio_id: str) -> list[RuleSetRecord]:
@@ -320,8 +359,10 @@ class PostgresMandateStore:
             cur = self._scoped(user_id)
             if rs.status == "draft":          # rules can change only while the set is a draft
                 self._write_rules(cur, rs)
-            cur.execute("UPDATE rule_set SET status = %s, open_clauses = %s, decision_note = %s WHERE rule_set_id = %s",
-                        (rs.status, json.dumps(list(rec.open_clauses)), rec.decision_note, rs.rule_set_id))
+            cur.execute("UPDATE rule_set SET status = %s, open_clauses = %s, decision_note = %s, dismissed_clauses = %s "
+                        "WHERE rule_set_id = %s",
+                        (rs.status, json.dumps(list(rec.open_clauses)), rec.decision_note,
+                         json.dumps([list(d) for d in rec.dismissed]), rs.rule_set_id))
 
     def approve(self, user_id: str, new: RuleSetRecord, closed: RuleSetRecord | None) -> None:
         with self.conn.transaction():            # both changes or neither

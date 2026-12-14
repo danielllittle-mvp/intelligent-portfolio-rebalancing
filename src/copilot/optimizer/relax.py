@@ -2,8 +2,14 @@
 
 Mandate rules never move.  Only portfolio manager preferences are relaxed, one axis at a time, in a
 fixed order (turnover, then tracking error).  Each candidate is found by bisection and confirmed by
-re-solving, so the reported relaxation is known to work.  It is the smallest feasible value on that
-axis to the stated step size, not a globally smallest change across all preferences.
+re-solving.  It is the smallest feasible value on that axis to the stated step size, not a globally
+smallest change across all preferences.
+
+What is established here is feasibility of the continuous solution.  Lot rounding and the final
+compliance check come later, so a relaxation is labeled basis="continuous" until the caller re-runs
+the full rebalance with it (copilot.workflow.engine does) and upgrades the claim only if the rounded
+trades pass.  A solver failure during the search is never treated as infeasibility: it raises
+SolverFailure, and no relaxation is offered.
 """
 from __future__ import annotations
 
@@ -13,6 +19,10 @@ from copilot.compliance.rules import RuleSet
 from copilot.optimizer.solve import Problem, Targets, solve
 
 
+class SolverFailure(Exception):
+    """The solver returned no answer (as opposed to proving the problem infeasible)."""
+
+
 @dataclass(frozen=True)
 class Relaxation:
     axis: str                 # max_turnover | max_te_bps
@@ -20,14 +30,26 @@ class Relaxation:
     tested_value: float
     unit: str
     message: str
+    basis: str = "continuous"  # continuous | rounded_and_compliant
 
 
-AXES = (("max_turnover", 1.0, 0.005, "decimal of NAV"), ("max_te_bps", 300.0, 1.0, "bps, annualized"))
+AXES = (("max_turnover", 1.0, 0.005, "decimal of NAV, one-way"), ("max_te_bps", 300.0, 1.0, "bps, annualized"))
+
+
+def label(axis: str, value: float) -> str:
+    return f"{value:.1%}" if axis == "max_turnover" else f"{value:.0f} bps"
+
+
+def axis_name(axis: str) -> str:
+    return "one-way turnover" if axis == "max_turnover" else "tracking error"
 
 
 def _feasible(p: Problem, t: Targets, rs: RuleSet) -> bool:
+    sol = solve(p, t, rs)
+    if sol.failed:
+        raise SolverFailure(f"solver returned {sol.status!r} while testing {t}")
     # Conservative: an "optimal_inaccurate" status near the boundary does not count as feasible.
-    return solve(p, t, rs).status == "optimal"
+    return sol.status == "optimal"
 
 
 def find_relaxation(p: Problem, t: Targets, rs: RuleSet) -> Relaxation | None:
@@ -44,17 +66,16 @@ def find_relaxation(p: Problem, t: Targets, rs: RuleSet) -> Relaxation | None:
                 hi = mid
             else:
                 lo = mid
-        tested = round(hi / step) * step
+        tested = round(round(hi / step) * step, 10)
         if tested < hi:
-            tested += step
+            tested = round(tested + step, 10)
         if not _feasible(p, replace(t, **{axis: tested}), rs):   # confirm before reporting
             continue
-        label = "one-way turnover" if axis == "max_turnover" else "tracking error"
-        shown = f"{tested:.1%}" if axis == "max_turnover" else f"{tested:.0f} bps"
-        asked = f"{requested:.1%}" if axis == "max_turnover" else f"{requested:.0f} bps"
+        name = axis_name(axis)
         return Relaxation(axis, requested, tested, unit,
-                          f"The request is not feasible with {label} at {asked}.  Raising {label} to {shown} "
-                          "meets every other target with all mandate rules unchanged.")
+                          f"The request is not feasible with {name} at {label(axis, requested)}.  Raising {name} "
+                          f"to {label(axis, tested)} makes the continuous solution feasible with all mandate "
+                          "rules unchanged; it has not yet been checked after lot rounding.")
     return None
 
 

@@ -56,22 +56,29 @@ class CopilotService:
         return self.governance
 
     def draft_rule_set(self, user_id: str, portfolio_id: str, effective_from: str) -> dict:
-        return self._gov().draft(user_id, portfolio_id, date.fromisoformat(effective_from)).view()
+        g = self._gov()
+        return g.view(g.draft(user_id, portfolio_id, date.fromisoformat(effective_from)))
 
     def get_rule_set_draft(self, user_id: str, rule_set_id: str) -> dict:
-        return self._gov().get(user_id, rule_set_id).view()
+        g = self._gov()
+        return g.view(g.get(user_id, rule_set_id))
 
     def edit_rule(self, user_id: str, rule_set_id: str, rule_id: str, params: dict) -> dict:
-        return self._gov().set_params(user_id, rule_set_id, rule_id, params).view()
+        g = self._gov()
+        return g.view(g.set_params(user_id, rule_set_id, rule_id, params))
 
     def add_rule(self, user_id: str, rule_set_id: str, rule_type: str, params: dict, clause_ref: str) -> dict:
-        return self._gov().add_rule(user_id, rule_set_id, rule_type, params, clause_ref).view()
+        g = self._gov()
+        return g.view(g.add_rule(user_id, rule_set_id, rule_type, params, clause_ref))
 
     def dismiss_clause(self, user_id: str, rule_set_id: str, clause_ref: str, reason: str) -> dict:
-        return self._gov().dismiss_clause(user_id, rule_set_id, clause_ref, reason).view()
+        g = self._gov()
+        return g.view(g.dismiss_clause(user_id, rule_set_id, clause_ref, reason))
 
     def approve_rule_set(self, user_id: str, rule_set_id: str) -> dict:
-        return self._gov().approve(user_id, rule_set_id).view()
+        g = self._gov()
+        return g.view(g.approve(user_id, rule_set_id))
 
     def reject_rule_set(self, user_id: str, rule_set_id: str, reason: str) -> dict:
-        return self._gov().reject(user_id, rule_set_id, reason).view()
+        g = self._gov()
+        return g.view(g.reject(user_id, rule_set_id, reason))
