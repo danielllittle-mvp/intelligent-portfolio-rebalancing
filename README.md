@@ -25,6 +25,12 @@ flowchart LR
 
 The language model only translates the request into a typed intent and drafts a narrative from the finished report.  The optimizer and compliance engine decide every trade, and the narrative is rejected in favor of a template if any figure in it does not match the report.
 
+## Screenshot
+
+The demonstration request after approval: the governing rule set with the policy clause behind each rule, the interpreted request the portfolio manager approved, the before-and-after report, and the rounded trade list.  From a local run on synthetic data.
+
+![A ready rebalance proposal: rule set with citations, interpreted request, before-and-after report, and trade list](docs/images/proposal_ready.png)
+
 ## Measured Results
 
 These results come from `python -m copilot.eval.run_eval` in offline mode: the in-memory stack, the deterministic stub parser in place of a language model, and a hashing embedder in place of Titan.  The parsing accuracy row therefore measures the stub, not a model; every other row exercises the real pipeline logic.  Results against the deployed system with Ollama and Bedrock are recorded with `--live` in `results/eval_results_live.md`.
@@ -54,7 +60,7 @@ These results come from `python -m copilot.eval.run_eval` in offline mode: the i
 | Lineage | Late rating correction; rerun at original known-as-of date | Original reproduced | Reproduced; corrected run's risk report reflects the correction |
 | Load | 20 concurrent requests across two users (in-memory, one process) | p50 and p95; no leaks | p50 2.48s, p95 2.78s; unique IDs; 0 cross-user |
 
-Web and MCP entitlement boundaries, the Postgres store, and row-level security are covered separately in `tests/` (80 tests, including Postgres contracts when `TEST_DATABASE_URL` is set).
+Web and MCP entitlement boundaries, the Postgres store, and row-level security are covered separately in `tests/` (82 tests, including Postgres contracts when `TEST_DATABASE_URL` is set).
 
 ## Design Decisions
 
