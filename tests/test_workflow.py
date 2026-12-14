@@ -26,7 +26,14 @@ from copilot.services import CopilotService
 from copilot.web.app import create_app
 from copilot.workflow.engine import Crash, Engine
 from copilot.workflow.state import State
-from copilot.workflow.store import AuditLog, InMemoryProposalStore, PostgresProposalStore, StaleWrite
+from copilot.workflow.store import (
+    AuditLog,
+    IdempotencyConflict,
+    InMemoryProposalStore,
+    PostgresProposalStore,
+    StaleWrite,
+    request_fingerprint,
+)
 
 REQ = scenarios.DEMO_REQUEST
 
@@ -75,9 +82,13 @@ def test_citations_and_onboarding(seed):
     assert citation_recall(rs, index) == 1.0
     assert all(h.clause.portfolio_id == "P2" for h in index.search("issuer limit", "P2"))
     drafts, review = draft_rules([Clause(**m) for m in seed.mandates if m["portfolio_id"] == "P1"])
-    assert {d.rule_type for d in drafts} == {"issuer_max", "ig_min", "exclusion"}
+    assert {d.rule_type for d in drafts} == {"issuer_max", "ig_min", "exclusion", "duration_band"}
+    assert next(d for d in drafts if d.rule_type == "duration_band").params == {"max_active_years": 1.5}
     assert all(d.status == "draft" for d in drafts)
-    assert [c.clause_ref for c in review] == ["IPS 3.1"]     # duration band has no extractor: sent to review
+    assert review == []
+    # A limit-like clause with no extractor is sent to manual review, never dropped.
+    odd = Clause("P1", "IPS 5.2", "The Account shall hold no more than 10% in securities maturing beyond 25 years.")
+    assert draft_rules([odd]) == ([], [odd])
 
 
 # ---- Parsing and routing --------------------------------------------------------------
@@ -236,17 +247,58 @@ def test_postgres_store_idempotency_and_concurrency(pg_conn, seed):
     from copilot.data.seed import write_to_postgres
     write_to_postgres(pg_conn, seed)
     store = PostgresProposalStore(pg_conn)
-    a, created_a = store.create_or_get("key-1", "P1", "user-a", REQ)
-    b, created_b = store.create_or_get("key-1", "P1", "user-a", REQ)
+    fp = request_fingerprint("P1", REQ, "2026-12-11", "2026-12-11T22:00:00+00:00")
+    a, created_a = store.create_or_get("key-1", "P1", "user-a", REQ, fp)
+    b, created_b = store.create_or_get("key-1", "P1", "user-a", REQ, fp)
     assert created_a and not created_b and a.proposal_id == b.proposal_id
+    # Scoped to the caller: user B's identical key is a different proposal, never user A's.
+    other, created_other = store.create_or_get("key-1", "P2", "user-b", REQ,
+                                               request_fingerprint("P2", REQ, "2026-12-11", "x"))
+    assert created_other and other.proposal_id != a.proposal_id and other.requested_by == "user-b"
+    # Bound to the request: the same key with a different request is rejected.
+    with pytest.raises(IdempotencyConflict):
+        store.create_or_get("key-1", "P1", "user-a", "Lengthen duration by 0.2 years",
+                            request_fingerprint("P1", "Lengthen duration by 0.2 years", "2026-12-11", "x"))
     a.state = State.INPUTS_RESOLVED
     store.save(a)
     b.state = State.BLOCKED
     with pytest.raises(StaleWrite):
         store.save(dataclasses.replace(b))
-    assert store.resumable() == [a.proposal_id]
+    assert set(store.resumable()) == {a.proposal_id, other.proposal_id}
 
 
 def test_entitlement_denied_at_submit():
     with pytest.raises(NotEntitled):
         make_engine().submit("user-b", "P1", REQ, "k", AS_OF, RECORDED_AT)
+
+
+# ---- Idempotency is scoped to the caller and bound to the request ------------------------------
+def test_idempotency_key_is_scoped_to_the_caller():
+    engine = make_engine()
+    a = engine.submit("user-a", "P1", REQ, "shared-key", AS_OF, RECORDED_AT)
+    b = engine.submit("user-b", "P2", "Lengthen duration by 0.2 years", "shared-key", AS_OF, RECORDED_AT)
+    assert a.proposal_id != b.proposal_id
+    assert a.requested_by == "user-a" and b.requested_by == "user-b"
+
+
+def test_idempotency_key_reuse_with_a_different_request_is_rejected():
+    engine = make_engine()
+    first = engine.submit("user-a", "P1", REQ, "k-edit", AS_OF, RECORDED_AT)
+    with pytest.raises(IdempotencyConflict):
+        engine.submit("user-a", "P1", "Shorten duration by 0.25 years", "k-edit", AS_OF, RECORDED_AT)
+    with pytest.raises(IdempotencyConflict):                 # same text, different pinned dates
+        engine.submit("user-a", "P1", REQ, "k-edit", AS_OF, RECORDED_AT.replace(hour=23))
+    again = engine.submit("user-a", "P1", "  " + REQ.replace(" ", "  ") + " ", "k-edit", AS_OF, RECORDED_AT)
+    assert again.proposal_id == first.proposal_id            # whitespace-only differences are the same request
+
+
+def test_web_rejects_key_reuse_and_page_issues_a_fresh_key(keys, verifier):
+    from copilot.web.app import INDEX_HTML
+    app = create_app(CopilotService(make_engine(), as_of=AS_OF, known_as_of=RECORDED_AT), verifier)
+    client = TestClient(app)
+    a = {"Authorization": f"Bearer {issue(keys[0], 'user-a')}"}
+    r1 = client.post("/proposals", json={"portfolio_id": "P1", "request": REQ, "idempotency_key": "page-1"}, headers=a)
+    r2 = client.post("/proposals", json={"portfolio_id": "P1", "request": "Shorten duration by 0.25 years",
+                                         "idempotency_key": "page-1"}, headers=a)
+    assert r1.status_code == 200 and r2.status_code == 409
+    assert "const key" not in INDEX_HTML and "idempotency_key:crypto.randomUUID()" in INDEX_HTML

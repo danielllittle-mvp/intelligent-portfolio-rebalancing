@@ -16,7 +16,7 @@ import structlog
 from copilot import config
 from copilot.compliance.rules import RuleSetUnresolved, resolve_rule_set
 from copilot.data.repository import NotEntitled, Repository
-from copilot.optimizer.relax import find_relaxation
+from copilot.optimizer.relax import find_relaxation, mandate_conflicts
 from copilot.optimizer.solve import Problem
 from copilot.parsing.intent import Intent
 from copilot.parsing.llm_parse import PROMPT_VERSION, ModelClient, intent_to_targets, parse_request
@@ -25,7 +25,7 @@ from copilot.rebalance import CASH_BUFFER, one_way_costs, rebalance
 from copilot.report import narrative, structured_report
 from copilot.risk import model as risk
 from copilot.workflow.state import State, advance
-from copilot.workflow.store import AuditLog, Proposal
+from copilot.workflow.store import AuditLog, IdempotencyConflict, Proposal, request_fingerprint
 
 log = structlog.get_logger()
 
@@ -54,7 +54,16 @@ class Engine:
             self.audit.record(None, user_id, "denied", reason="not entitled", portfolio_id=portfolio_id)
             raise NotEntitled(f"{user_id} is not entitled to {portfolio_id}")
         key = idempotency_key or uuid.uuid4().hex
-        p, created = self.store.create_or_get(key, portfolio_id, user_id, request)
+        fingerprint = request_fingerprint(portfolio_id, request, as_of.isoformat(), known_as_of.isoformat())
+        try:
+            # Keys are scoped to the caller; reusing one with a different request raises IdempotencyConflict.
+            p, created = self.store.create_or_get(key, portfolio_id, user_id, request, fingerprint)
+        except IdempotencyConflict:
+            self.audit.record(None, user_id, "rejected", reason="idempotency key reused with a different request",
+                              idempotency_key=key)
+            raise
+        if p.requested_by != user_id:          # defense in depth: the store is already scoped by user
+            raise NotEntitled(f"{user_id} may not access {p.proposal_id}")
         if created:
             p.pinned_inputs = {"as_of": as_of.isoformat(), "known_as_of": known_as_of.isoformat()}
             p = self.store.save(p)
@@ -184,8 +193,14 @@ class Engine:
             v = vectors(snap)
             problem = Problem(model.sigma, v.benchmark, v.current, v.durations, one_way_costs(v.bonds), v.bonds,
                               cash_buffer=CASH_BUFFER)
+            conflicts = mandate_conflicts(problem, targets, rs)
+            if conflicts:
+                return self._block(p, "Not permitted by the mandate: " + "  ".join(conflicts), relaxation=None)
             relax = find_relaxation(problem, targets, rs)
-            return self._block(p, "Infeasible as requested", relaxation=asdict(relax) if relax else None)
+            if relax is None:
+                return self._block(p, "Infeasible as requested: no tested relaxation of turnover or tracking error "
+                                      "meets the request with mandate rules unchanged", relaxation=None)
+            return self._block(p, "Infeasible as requested", relaxation=asdict(relax))
         rows = structured_report(res.before, res.after, snap.snapshot_id, res.turnover, res.estimated_cost_bps,
                                  len(res.trades), len(res.warnings))
         text, source = narrative(rows, None, self.cfg.narrative_client)

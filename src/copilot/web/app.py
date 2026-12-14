@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from copilot.auth import TokenVerifier, Unauthorized
 from copilot.data.repository import NotEntitled
 from copilot.services import CopilotService
+from copilot.workflow.store import IdempotencyConflict
 
 
 class ProposeBody(BaseModel):
@@ -52,6 +53,8 @@ def create_app(service: CopilotService, verifier: TokenVerifier, mcp=None) -> Fa
             return fn(*args)
         except NotEntitled as exc:
             raise HTTPException(403, str(exc)) from exc
+        except IdempotencyConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
 
     @app.get("/health")
     def health() -> dict:
@@ -95,13 +98,15 @@ pre{background:#f5f5f5;padding:1rem;overflow:auto}button{margin:.5rem .5rem .5re
 <button onclick="propose()">Propose</button><button onclick="approve()">Approve intent</button>
 <pre id="out"></pre>
 <script>
-let pid=null; const key=crypto.randomUUID();
+let pid=null;
 async function call(path, method, body){
   const r = await fetch(path,{method,headers:{"Content-Type":"application/json",
     "Authorization":"Bearer "+document.getElementById("token").value},body:body?JSON.stringify(body):undefined});
   const j = await r.json(); document.getElementById("out").textContent = JSON.stringify(j,null,2); return j;}
+// A fresh idempotency key for every new submission: editing the request and proposing again creates a
+// new proposal.  The key exists so a network retry of the same submission cannot create a duplicate.
 async function propose(){ const j = await call("/proposals","POST",{portfolio_id:document.getElementById("pid").value,
-  request:document.getElementById("req").value, idempotency_key:key}); pid=j.proposal_id; }
+  request:document.getElementById("req").value, idempotency_key:crypto.randomUUID()}); pid=j.proposal_id; }
 async function approve(){ if(pid) await call("/proposals/"+pid+"/approve","POST"); }
 </script></body></html>"""
 

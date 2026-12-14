@@ -140,6 +140,7 @@ RULE_QUERIES = {
     "ig_min": "minimum percentage rated investment grade",
     "exclusion": "restricted list securities not purchase or hold",
     "sector_max": "maximum percentage in a sector",
+    "duration_band": "effective duration within years of the benchmark",
 }
 
 

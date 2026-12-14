@@ -1,10 +1,14 @@
 """Durable proposal storage with idempotency, and the audit log.
 
-create_or_get is idempotent: the same idempotency key always returns the same proposal.  Saves use
-an optimistic version check, so two workers can never both advance one proposal.
+create_or_get is idempotent per caller: the same user and idempotency key always return the same
+proposal, provided the request is the same.  Keys are scoped to the user, so one user's key can
+never return another user's proposal, and reusing a key with a different request raises
+IdempotencyConflict instead of returning the earlier proposal.  Saves use an optimistic version
+check, so two workers can never both advance one proposal.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import uuid
@@ -16,6 +20,16 @@ from copilot.workflow.state import State
 
 class StaleWrite(Exception):
     """Another worker saved this proposal first."""
+
+
+class IdempotencyConflict(Exception):
+    """The caller reused an idempotency key with a different request."""
+
+
+def request_fingerprint(portfolio_id: str, request: str, as_of: str, known_as_of: str) -> str:
+    """Hash of everything that defines a submission.  Whitespace in the request text is normalized."""
+    canonical = json.dumps([portfolio_id, " ".join(request.split()), as_of, known_as_of])
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 @dataclass
@@ -32,20 +46,31 @@ class Proposal:
     error: str | None = None
     retry_from: State | None = None
     version: int = 0
+    request_fingerprint: str = ""
+
+
+def _check_same_request(p: Proposal, fingerprint: str) -> None:
+    if p.request_fingerprint != fingerprint:
+        raise IdempotencyConflict(f"Idempotency key {p.idempotency_key} was already used for a different "
+                                  f"request ({p.proposal_id}); submit with a new key")
 
 
 class InMemoryProposalStore:
     def __init__(self) -> None:
         self._by_id: dict[str, Proposal] = {}
-        self._by_key: dict[str, str] = {}
+        self._by_key: dict[tuple[str, str], str] = {}     # (user_id, key) -> proposal_id
         self._lock = threading.Lock()
 
-    def create_or_get(self, key: str, portfolio_id: str, user_id: str, request: str) -> tuple[Proposal, bool]:
+    def create_or_get(self, key: str, portfolio_id: str, user_id: str, request: str,
+                      fingerprint: str) -> tuple[Proposal, bool]:
         with self._lock:
-            if key in self._by_key:
-                return _copy(self._by_id[self._by_key[key]]), False
-            p = Proposal(f"PR-{uuid.uuid4().hex[:12]}", key, portfolio_id, user_id, request)
-            self._by_id[p.proposal_id], self._by_key[key] = p, p.proposal_id
+            if (user_id, key) in self._by_key:
+                existing = self._by_id[self._by_key[(user_id, key)]]
+                _check_same_request(existing, fingerprint)
+                return _copy(existing), False
+            p = Proposal(f"PR-{uuid.uuid4().hex[:12]}", key, portfolio_id, user_id, request,
+                         request_fingerprint=fingerprint)
+            self._by_id[p.proposal_id], self._by_key[(user_id, key)] = p, p.proposal_id
             return _copy(p), True
 
     def get(self, proposal_id: str) -> Proposal | None:
@@ -74,17 +99,18 @@ def _copy(p: Proposal) -> Proposal:
 
 
 class PostgresProposalStore:
-    """Same contract on the proposal table (idempotency_key is UNIQUE; version guards concurrent saves)."""
+    """Same contract on the proposal table: (requested_by, idempotency_key) is UNIQUE, and version guards
+    concurrent saves."""
 
     COLS = ("proposal_id", "idempotency_key", "portfolio_id", "requested_by", "request_text", "state",
-            "intent", "pinned_inputs", "result", "error", "retry_from", "version")
+            "intent", "pinned_inputs", "result", "error", "retry_from", "version", "request_fingerprint")
 
     def __init__(self, conn) -> None:
         self.conn = conn
 
-    def _select(self, where: str, arg) -> Proposal | None:
+    def _select(self, where: str, args: tuple) -> Proposal | None:
         with self.conn.cursor() as cur:
-            cur.execute(f"SELECT {', '.join(self.COLS)} FROM proposal WHERE {where} = %s", (arg,))
+            cur.execute(f"SELECT {', '.join(self.COLS)} FROM proposal WHERE {where}", args)
             row = cur.fetchone()
         self.conn.commit()
         if not row:
@@ -95,19 +121,23 @@ class PostgresProposalStore:
         d["pinned_inputs"], d["result"] = d["pinned_inputs"] or {}, d["result"] or {}
         return Proposal(**d)
 
-    def create_or_get(self, key: str, portfolio_id: str, user_id: str, request: str) -> tuple[Proposal, bool]:
+    def create_or_get(self, key: str, portfolio_id: str, user_id: str, request: str,
+                      fingerprint: str) -> tuple[Proposal, bool]:
         pid = f"PR-{uuid.uuid4().hex[:12]}"
         with self.conn.cursor() as cur:
             cur.execute("INSERT INTO proposal (proposal_id, idempotency_key, portfolio_id, requested_by, "
-                        "request_text, state) VALUES (%s, %s, %s, %s, %s, %s) "
-                        "ON CONFLICT (idempotency_key) DO NOTHING RETURNING proposal_id",
-                        (pid, key, portfolio_id, user_id, request, State.REQUESTED.value))
+                        "request_text, state, request_fingerprint) VALUES (%s, %s, %s, %s, %s, %s, %s) "
+                        "ON CONFLICT (requested_by, idempotency_key) DO NOTHING RETURNING proposal_id",
+                        (pid, key, portfolio_id, user_id, request, State.REQUESTED.value, fingerprint))
             created = cur.fetchone() is not None
         self.conn.commit()
-        return self._select("idempotency_key", key), created
+        p = self._select("requested_by = %s AND idempotency_key = %s", (user_id, key))
+        if not created:
+            _check_same_request(p, fingerprint)
+        return p, created
 
     def get(self, proposal_id: str) -> Proposal | None:
-        return self._select("proposal_id", proposal_id)
+        return self._select("proposal_id = %s", (proposal_id,))
 
     def save(self, p: Proposal) -> Proposal:
         with self.conn.cursor() as cur:

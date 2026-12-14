@@ -37,6 +37,9 @@ These results come from `python -m copilot.eval.run_eval` in offline mode: the i
 | Citations | Each rule's source clause in the top 3 (offline hashing embedder) | 100% | 100% |
 | Math | Hand-calculated three-bond fixture (4.80 years, 36.06 bps) | Exact match | Pass |
 | Rounding | Seeded case: issuer cap 2.9%, $1,000,000 lots | Blocked | Blocked |
+| Sector cap | Demonstration request with Treasuries capped at 24.5% (IPS 4.4; 24.14% held) | Ready and within the cap | Ready; Treasuries 24.14% to 24.50% (uncapped: to 25.64%); 10 trades |
+| Duration band | P1 is +0.80 years active; lengthen by 0.6 (inside +/- 1.5) and by 1.0 (outside) | Inside ready; outside blocked, clause named, not relaxed | Inside ready at +1.40 years active; outside blocked, cites IPS 3.1, no relaxation offered |
+| Idempotency scope | Two users reuse one key; one user reuses a key with an edited request | Separate proposals; edit rejected | Separate proposals; edit rejected |
 | Infeasibility | 3 infeasible requests; tested turnover relaxation re-solves | Every time | 3/3 |
 | Minimum change | Duration-only request; Energy credit overweight not requested to change | Overweight kept | Kept: active Energy DTS 44.3 to 44.3; tracking error 83.7 to 60.6 bps; one-way turnover 1.07% |
 | Bucket targets | "Add A industrials by 1 point" (exact rating band, +/- 0.25% tolerance) | +1.00% +/- 0.25% | +1.00% to A industrials; one-way turnover 1.25% |
@@ -46,18 +49,18 @@ These results come from `python -m copilot.eval.run_eval` in offline mode: the i
 | Idempotency | Same request retried with the same key | Same proposal ID | Same |
 | Recovery | Worker killed after approval, then restarted | Resumes, approval kept | Ready |
 | Lineage | Late rating correction; rerun at original known-as-of date | Original reproduced | Reproduced; corrected run's risk report reflects the correction |
-| Load | 20 concurrent requests across two users (in-memory, one process) | p50 and p95; no leaks | p50 2.47s, p95 2.93s; unique IDs; 0 cross-user |
+| Load | 20 concurrent requests across two users (in-memory, one process) | p50 and p95; no leaks | p50 2.61s, p95 3.08s; unique IDs; 0 cross-user |
 
-Web and MCP entitlement boundaries, the Postgres store, and row-level security are covered separately in `tests/` (40 tests, including Postgres contracts when `TEST_DATABASE_URL` is set).
+Web and MCP entitlement boundaries, the Postgres store, and row-level security are covered separately in `tests/` (48 tests, including Postgres contracts when `TEST_DATABASE_URL` is set).
 
 ## Design Decisions
 
 1. **Rules are data, not search results.**  Each portfolio has a versioned, effective-dated, approved rule set loaded by portfolio ID.  A proposal is blocked when no approved rule set applies.  pgvector supplies citations for each rule and assists with drafting rules when a mandate is onboarded; drafts never reach the runtime until approved.
 2. **Change as little as possible.**  The optimizer minimizes transaction costs plus the risk of the trade list itself, with the request and the mandate rules as constraints.  It does not pull the portfolio toward the benchmark unless the request sets a tracking-error limit, so deliberate active positions that the request does not mention are kept.  Each requested target is a band (duration within 0.05 years, a sector and rating bucket within 0.25% of NAV), and a small penalty centers the answer in the band rather than at its nearest edge.  Rating buckets match the letter rating exactly: "A" never includes AA or AAA.
-3. **Compliance runs on what would be traded.**  Continuous weights are rounded to tradable lots, and holdings, cash, and every hard constraint are recomputed from the rounded trades.  A proposal that is feasible before rounding can still be blocked after it.  The requested targets are re-checked on the rounded trades as well; a miss larger than the report's display precision is listed as a warning on the proposal rather than a block, because it concerns the portfolio manager's preference, not the mandate.
+3. **Compliance runs on what would be traded.**  Every supported mandate rule (issuer cap, investment grade floor, exclusion list, sector cap, and duration within a band of the benchmark) is a constraint in the optimizer, so a request with a compliant solution is never rejected at the final check; the optimizer refuses a rule type it does not handle.  A request the mandate forbids, such as a duration outside the band, is blocked with the rule and its clause named, and no relaxation is offered: only the portfolio manager's preferences are ever relaxed.  Continuous weights are rounded to tradable lots, and holdings, cash, and every hard constraint are recomputed from the rounded trades.  A proposal that is feasible before rounding can still be blocked after it.  The requested targets are re-checked on the rounded trades as well; a miss larger than the report's display precision is listed as a warning on the proposal rather than a block, because it concerns the portfolio manager's preference, not the mandate.
 4. **Routing enforces data policy.**  A policy check runs before any provider call.  Payloads that contain holdings go only to the self-hosted model inside the VPC; an external fallback for such a payload is denied with a clear status.
 5. **Entitlements live in the data layer.**  Users sign in through Amazon Cognito; the server validates the token and maps the user to a scoped database session with row-level security.  The user's token is never forwarded downstream.
-6. **Proposals are durable.**  Each proposal is a persisted state machine with an idempotency key, so retries return the same proposal and a restarted worker resumes from the last committed step.
+6. **Proposals are durable.**  Each proposal is a persisted state machine with an idempotency key, so a retried submission returns the same proposal and a restarted worker resumes from the last committed step.  Keys are scoped to the caller, so one user's key can never return another user's proposal, and each key is bound to a fingerprint of the portfolio, request text, and pinned dates: reusing a key with a different request is rejected (HTTP 409) rather than returning the earlier proposal.  The web interface issues a fresh key for every submission.
 7. **Point-in-time correctness.**  Holdings and bond analytics carry both a valid-from date and a recorded-at time, so a rerun with an earlier known-as-of date reproduces the original proposal after a later correction.
 
 ## Units

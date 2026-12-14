@@ -99,7 +99,7 @@ def rebalance(snap: Snapshot, rule_set: RuleSet, targets: Targets, model: RiskMo
 
     rounded = round_to_lots(sol.weights, v.nav, v.prices, v.lot_sizes)
     cash = 1.0 - float(rounded.sum())
-    breaches = check(rounded, v.bonds, rule_set)
+    breaches = check(rounded, v.bonds, rule_set, benchmark=v.benchmark)
     if cash < -1e-9:
         breaches.append(Breach("cash", "n/a", f"Rounded trades overspend by {-cash:.4%} of NAV"))
 

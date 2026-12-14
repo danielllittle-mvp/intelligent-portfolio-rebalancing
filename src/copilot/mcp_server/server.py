@@ -16,6 +16,7 @@ from mcp.server.mcpserver import MCPServer
 from copilot.auth import TokenVerifier, Unauthorized
 from copilot.data.repository import NotEntitled
 from copilot.services import CopilotService
+from copilot.workflow.store import IdempotencyConflict
 
 
 class CognitoMcpVerifier:
@@ -44,6 +45,8 @@ def _guard(fn, *args):
         return fn(_user(), *args)
     except NotEntitled as exc:
         return {"error": "forbidden", "detail": str(exc)}
+    except IdempotencyConflict as exc:
+        return {"error": "conflict", "detail": str(exc)}
 
 
 def build_mcp(service: CopilotService, verifier: TokenVerifier | None, resource_url: str) -> MCPServer:

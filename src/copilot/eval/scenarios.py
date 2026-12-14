@@ -4,6 +4,7 @@ from __future__ import annotations
 import dataclasses
 from datetime import UTC, datetime
 
+from copilot.compliance.rules import Rule
 from copilot.data.seed import Seed
 
 DEMO_REQUEST = "Shorten duration by 0.5 years, cut BBB energy by 2 points, and keep tracking error under 75 bps"
@@ -45,3 +46,25 @@ def late_rating_correction(seed: Seed) -> dict:
     row = {**target, "recorded_at": LATE_CORRECTION_AT, "rating": "BB", "is_ig": False}
     seed.analytics_rows.append(row)
     return row
+
+
+TREASURY_CAP = 0.245
+
+
+def sector_cap(seed: Seed) -> Seed:
+    """The client caps U.S. Treasuries at 24.5% of NAV (IPS 4.4).  P1 holds about 24.1%, and the
+    demonstration request would otherwise shorten duration mainly by buying short Treasuries, taking
+    them to about 25.6%.  With the cap in the optimizer the request is met another way; without it,
+    the continuous solution breaches the cap and the proposal would be blocked at the final check."""
+    capped = []
+    for rs in seed.rule_sets:
+        if rs.portfolio_id == "P1" and rs.version == 1:
+            cap = Rule("P1-v1-R5", "sector_max", {"sector": "Treasury", "max_weight": TREASURY_CAP},
+                       "IPS 4.4")
+            rs = dataclasses.replace(rs, rules=(*rs.rules, cap))
+        capped.append(rs)
+    seed.rule_sets = capped
+    seed.mandates = [*seed.mandates, {"portfolio_id": "P1", "clause_ref": "IPS 4.4",
+                                      "body": "Obligations of the U.S. Treasury shall not exceed 24.5% of the "
+                                              "Account's assets."}]
+    return seed

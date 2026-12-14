@@ -27,6 +27,7 @@ from copilot.gateway.policy import Route
 from copilot.parsing.intent import Intent, semantic_check
 from copilot.parsing.llm_parse import parse_request
 from copilot.parsing.stub_client import StubClient
+from copilot.portfolio import vectors
 from copilot.rag.citations import Clause, ClauseIndex, HashingEmbedder, citation_recall
 from copilot.report import Row, validate_narrative
 from copilot.workflow.engine import Crash, Engine, EngineConfig
@@ -97,10 +98,61 @@ def run(live: bool) -> list[tuple[str, str, str, str]]:
                                      "under 75 bps", "round", AS_OF, RECORDED_AT).proposal_id)
     add("Rounding", "Seeded case: issuer cap 2.9%, $1,000,000 lots", "Blocked", p.state.value.capitalize())
 
+    # Sector cap enforced by the optimizer, not only by the final check
+    seed_ = build_seed()
+    bonds_ = {b["bond_id"]: b for b in seed_.bonds}
+
+    def treasury_change(result: dict) -> float:
+        return sum(t["weight_change"] for t in result.get("trades", [])
+                   if bonds_[t["bond_id"]]["sector"] == "Treasury")
+
+    e = engine(build_seed(), client)
+    uncapped = e.approve("user-a", e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "uncapped", AS_OF,
+                                            RECORDED_AT).proposal_id)
+    e = engine(scenarios.sector_cap(build_seed()), client)
+    p = e.approve("user-a", e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "sector", AS_OF,
+                                     RECORDED_AT).proposal_id)
+    snap_ = InMemoryRepository(seed_).snapshot("user-a", "P1", AS_OF, RECORDED_AT)
+    v_ = vectors(snap_)
+    held = sum(w for w, b in zip(v_.current, v_.bonds) if b["sector"] == "Treasury")
+    after = held + treasury_change(p.result)
+    add("Sector cap", f"Demonstration request with Treasuries capped at {scenarios.TREASURY_CAP:.1%} (IPS 4.4; "
+        f"{held:.2%} held)", "Ready and within the cap",
+        f"{p.state.value.capitalize()}; Treasuries {held:.2%} to {after:.2%} "
+        f"(uncapped: to {held + treasury_change(uncapped.result):.2%}); {len(p.result.get('trades', []))} trades")
+
+    # Mandate duration band (IPS 3.1): within +/- 1.5 years of the benchmark
+    e = engine(parser=client)
+    inside = e.approve("user-a", e.submit("user-a", "P1", "Lengthen duration by 0.6 years", "band-in", AS_OF,
+                                          RECORDED_AT).proposal_id)
+    outside = e.approve("user-a", e.submit("user-a", "P1", "Lengthen duration by 1.0 years", "band-out", AS_OF,
+                                           RECORDED_AT).proposal_id)
+    active_in = {r["metric"]: r for r in inside.result.get("report", [])}.get("Active duration", {}).get("after")
+    names_clause = "IPS 3.1" in (outside.error or "")
+    add("Duration band", "P1 is +0.80 years active; lengthen by 0.6 (inside +/- 1.5) and by 1.0 (outside)",
+        "Inside ready; outside blocked, clause named, not relaxed",
+        f"Inside {inside.state.value} at {active_in:+.2f} years active; outside {outside.state.value}"
+        f"{', cites IPS 3.1' if names_clause else ''}"
+        f"{', no relaxation offered' if outside.result.get('relaxation') is None else ', RELAXATION OFFERED'}")
+
+    # Idempotency scoped to the caller and bound to the request
+    e = engine(parser=client)
+    a = e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "shared", AS_OF, RECORDED_AT)
+    b = e.submit("user-b", "P2", "Lengthen duration by 0.2 years", "shared", AS_OF, RECORDED_AT)
+    from copilot.workflow.store import IdempotencyConflict
+    try:
+        e.submit("user-a", "P1", "Shorten duration by 0.25 years", "shared", AS_OF, RECORDED_AT)
+        conflict = "returned the earlier proposal"
+    except IdempotencyConflict:
+        conflict = "rejected"
+    add("Idempotency scope", "Two users reuse one key; one user reuses a key with an edited request",
+        "Separate proposals; edit rejected",
+        f"{'Separate proposals' if a.proposal_id != b.proposal_id else 'SHARED PROPOSAL'}; edit {conflict}")
+
     # Infeasibility
     infeasible = ["Shorten duration by 1.0 years and keep turnover under 3%",
                   "Shorten duration by 0.8 years and keep turnover under 2%",
-                  "Lengthen duration by 1.0 years and keep turnover under 3%"]
+                  "Lengthen duration by 0.6 years and keep turnover under 1%"]
     confirmed = 0
     for i, req in enumerate(infeasible):
         e = engine(parser=client)

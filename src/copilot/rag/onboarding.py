@@ -14,6 +14,7 @@ from copilot.rag.citations import Clause
 _ISSUER = re.compile(r"not hold more than (\d+(?:\.\d+)?)% of assets in securities of any single issuer", re.IGNORECASE)
 _IG = re.compile(r"at least (\d+(?:\.\d+)?)% of the account's assets shall be rated investment grade", re.IGNORECASE)
 _RESTRICTED = re.compile(r"restricted list", re.IGNORECASE)
+_DURATION = re.compile(r"duration within plus or minus (\d+(?:\.\d+)?) years of the benchmark", re.IGNORECASE)
 _EXEMPT = re.compile(r"excluding obligations of the U\.S\. Treasury and U\.S\. government agencies", re.IGNORECASE)
 
 
@@ -37,6 +38,8 @@ def draft_rules(clauses: list[Clause]) -> tuple[list[DraftRule], list[Clause]]:
             drafts.append(DraftRule("issuer_max", params, c.clause_ref))
         elif m := _IG.search(c.body):
             drafts.append(DraftRule("ig_min", {"min_weight": float(m.group(1)) / 100}, c.clause_ref))
+        elif m := _DURATION.search(c.body):
+            drafts.append(DraftRule("duration_band", {"max_active_years": float(m.group(1))}, c.clause_ref))
         elif _RESTRICTED.search(c.body):
             drafts.append(DraftRule("exclusion", {"bond_ids": []}, c.clause_ref,
                                     note="Restricted list must be supplied by the client and attached on review"))

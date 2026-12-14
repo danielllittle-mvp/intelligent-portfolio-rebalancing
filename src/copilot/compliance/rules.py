@@ -15,10 +15,15 @@ class RuleSetUnresolved(Exception):
     """No approved rule set applies on the as-of date; the proposal must be blocked."""
 
 
+# Every mandate rule type the system supports.  The compliance check and the optimizer must each
+# handle all of them; tests/test_optimizer_behavior.py asserts that they do.
+RULE_TYPES = ("issuer_max", "ig_min", "exclusion", "sector_max", "duration_band")
+
+
 @dataclass(frozen=True)
 class Rule:
     rule_id: str
-    rule_type: str          # issuer_max | ig_min | exclusion | sector_max
+    rule_type: str          # issuer_max | ig_min | exclusion | sector_max | duration_band
     params: dict
     clause_ref: str
 
@@ -53,8 +58,13 @@ class Breach:
     message: str
 
 
-def check(weights: np.ndarray, bonds: list[dict], rule_set: RuleSet, tol: float = 1e-9) -> list[Breach]:
-    """Evaluate every rule; return all breaches (empty list means compliant)."""
+def check(weights: np.ndarray, bonds: list[dict], rule_set: RuleSet, tol: float = 1e-9,
+          benchmark: np.ndarray | None = None) -> list[Breach]:
+    """Evaluate every rule; return all breaches (empty list means compliant).
+
+    duration_band needs the benchmark weights: portfolio effective duration must stay within
+    max_active_years of the benchmark's.  Cash, if any, has zero duration.
+    """
     breaches: list[Breach] = []
     for rule in rule_set.rules:
         if rule.rule_type == "issuer_max":
@@ -83,6 +93,15 @@ def check(weights: np.ndarray, bonds: list[dict], rule_set: RuleSet, tol: float 
             if total > rule.params["max_weight"] + tol:
                 breaches.append(Breach(rule.rule_id, rule.clause_ref,
                                        f"Sector {rule.params['sector']} at {total:.4%} exceeds {rule.params['max_weight']:.2%}"))
+        elif rule.rule_type == "duration_band":
+            if benchmark is None:
+                raise ValueError("duration_band requires the benchmark weights")
+            durations = np.array([b["eff_duration"] for b in bonds], dtype=float)
+            active = float(weights @ durations) - float(benchmark @ durations)
+            limit = rule.params["max_active_years"]
+            if abs(active) > limit + tol:
+                breaches.append(Breach(rule.rule_id, rule.clause_ref,
+                                       f"Active duration {active:+.2f} years is outside +/- {limit:.2f} years"))
         else:
             raise ValueError(f"Unknown rule type {rule.rule_type}")
     return breaches

@@ -122,6 +122,16 @@ def solve(p: Problem, t: Targets, rule_set: RuleSet) -> Solution:
         elif rule.rule_type == "exclusion":
             banned = set(rule.params["bond_ids"])
             cons += [w[i] == 0 for i, b in enumerate(p.bonds) if b["bond_id"] in banned]
+        elif rule.rule_type == "duration_band":
+            band = rule.params["max_active_years"] - MANDATE_MARGIN
+            cons += [cp.abs(w @ p.durations - float(p.benchmark @ p.durations)) <= band]
+        elif rule.rule_type == "sector_max":
+            in_sector = np.array([b["sector"] == rule.params["sector"] for b in p.bonds], dtype=float)
+            cons += [in_sector @ w <= rule.params["max_weight"] - MANDATE_MARGIN]
+        else:
+            # Every rule type the compliance check enforces must be a constraint here, or the optimizer
+            # could return a solution that the final check then blocks.  Fail loudly instead.
+            raise ValueError(f"Optimizer has no constraint for mandate rule type {rule.rule_type!r}")
 
     prob = cp.Problem(objective, cons)
     try:

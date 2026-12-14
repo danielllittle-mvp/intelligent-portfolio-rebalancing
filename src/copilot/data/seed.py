@@ -20,6 +20,7 @@ RECORDED_AT = datetime(2026, 12, 11, 22, 0, tzinfo=UTC)
 NAV = {"P1": 250_000_000.0, "P2": 150_000_000.0}
 FAR_FUTURE = date(9999, 12, 31)
 ISSUER_CAP = 0.03
+DURATION_BAND_YEARS = 1.5   # IPS 3.1: effective duration within +/- 1.5 years of the Benchmark
 EXEMPT = ["Treasury", "Agency"]
 EXCLUDED = ["SYN00013"]               # on the client restricted list (IPS 4.5)
 
@@ -91,6 +92,7 @@ def _rule_sets() -> list[RuleSet]:
             Rule(f"{pid}-v{version}-R1", "issuer_max", {"max_weight": ISSUER_CAP, "exempt_sectors": EXEMPT}, "IPS 4.2"),
             Rule(f"{pid}-v{version}-R2", "ig_min", {"min_weight": ig_min}, "IPS 4.3"),
             Rule(f"{pid}-v{version}-R3", "exclusion", {"bond_ids": EXCLUDED}, "IPS 4.5"),
+            Rule(f"{pid}-v{version}-R4", "duration_band", {"max_active_years": DURATION_BAND_YEARS}, "IPS 3.1"),
         ))
     return [
         base("P1", 1, date(2026, 1, 1), date(2027, 1, 1), 0.80),
