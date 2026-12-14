@@ -1,0 +1,140 @@
+# Fixed Income Rebalancing Copilot
+
+This project allows a fixed income portfolio manager to request a rebalance in plain English and receive a tradable proposal that can be traced to the exact data, rules, and model versions used to produce it.  The language model interprets the request; a deterministic optimizer and rules engine make every decision; the portfolio manager approves the intent before anything is solved.  The copilot proposes trades and never sends orders.
+
+All data in this repository is synthetic or public.  Treasury yields are sourced from FRED; every bond, spread, rating, and mandate is generated and labeled as synthetic.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    PM[Portfolio manager] -->|Cognito sign-in| WEB[Web interface]
+    AGENT[MCP client] -->|Bearer token| MCP[MCP server]
+    WEB --> API[FastAPI service on ECS]
+    MCP --> API
+    API --> WF[Proposal state machine]
+    WF --> GW{Routing policy}
+    GW -->|Holdings: local only| OLL[Ollama in VPC]
+    GW -->|Derived figures and mandate text| BR[Amazon Bedrock]
+    WF --> OPT[cvxpy optimizer and lot rounding]
+    OPT --> CMP[Compliance on rounded trades]
+    WF --> PG[(PostgreSQL with RLS: point-in-time holdings, rule sets, proposals, audit log)]
+    PG --- VEC[(pgvector: mandate clauses for citations)]
+    WRK[Worker on ECS] --> WF
+```
+
+The language model only translates the request into a typed intent and drafts a narrative from the finished report.  The optimizer and compliance engine decide every trade, and the narrative is rejected in favor of a template if any figure in it does not match the report.
+
+## Measured Results
+
+These results come from `python -m copilot.eval.run_eval` in offline mode: the in-memory stack, the deterministic stub parser in place of a language model, and a hashing embedder in place of Titan.  The parsing accuracy row therefore measures the stub, not a model; every other row exercises the real pipeline logic.  Results against the deployed system with Ollama and Bedrock are recorded with `--live` in `results/eval_results_live.md`.
+
+| Area | Test | Target | Result |
+| --- | --- | --- | --- |
+| Parsing | 24 labeled requests, exact match (stub, not a model) | 90% or better | 24/24 (100%); routes {'local': 24, 'external': 0, 'failed': 0} |
+| Parsing | 6 wrong parses (direction and unit errors) caught | All | 6/6 (1 by schema bounds, rest by semantic checks) |
+| Rule resolution | Proposals created past input resolution without an approved rule set | 0 | 0 |
+| Citations | Each rule's source clause in the top 3 (offline hashing embedder) | 100% | 100% |
+| Math | Hand-calculated three-bond fixture (4.80 years, 36.06 bps) | Exact match | Pass |
+| Rounding | Seeded case: issuer cap 2.9%, $1,000,000 lots | Blocked | Blocked |
+| Infeasibility | 3 infeasible requests; tested turnover relaxation re-solves | Every time | 3/3 |
+| Narrative | Figures in the narrative that map to the report (template) | 100% | 100% |
+| Entitlements | User B requests User A's proposal and portfolio (service layer; web and MCP in tests) | Denied | 2/2 denied |
+| Routing | Holdings-bearing request whose local parse fails | Fallback denied | Denied with status |
+| Idempotency | Same request retried with the same key | Same proposal ID | Same |
+| Recovery | Worker killed after approval, then restarted | Resumes, approval kept | Ready |
+| Lineage | Late rating correction; rerun at original known-as-of date | Original reproduced | Reproduced; corrected run differs |
+| Load | 20 concurrent requests across two users (in-memory, one process) | p50 and p95; no leaks | p50 2.85s, p95 3.31s; unique IDs; 0 cross-user |
+
+Web and MCP entitlement boundaries, the Postgres store, and row-level security are covered separately in `tests/` (33 tests, including Postgres contracts when `TEST_DATABASE_URL` is set).
+
+## Design Decisions
+
+1. **Rules are data, not search results.**  Each portfolio has a versioned, effective-dated, approved rule set loaded by portfolio ID.  A proposal is blocked when no approved rule set applies.  pgvector supplies citations for each rule and assists with drafting rules when a mandate is onboarded; drafts never reach the runtime until approved.
+2. **Compliance runs on what would be traded.**  Continuous weights are rounded to tradable lots, and holdings, cash, and every hard constraint are recomputed from the rounded trades.  A proposal that is feasible before rounding can still be blocked after it.
+3. **Routing enforces data policy.**  A policy check runs before any provider call.  Payloads that contain holdings go only to the self-hosted model inside the VPC; an external fallback for such a payload is denied with a clear status.
+4. **Entitlements live in the data layer.**  Users sign in through Amazon Cognito; the server validates the token and maps the user to a scoped database session with row-level security.  The user's token is never forwarded downstream.
+5. **Proposals are durable.**  Each proposal is a persisted state machine with an idempotency key, so retries return the same proposal and a restarted worker resumes from the last committed step.
+6. **Point-in-time correctness.**  Holdings and bond analytics carry both a valid-from date and a recorded-at time, so a rerun with an earlier known-as-of date reproduces the original proposal after a later correction.
+
+## Units
+
+Tracking error is annualized and reported in basis points.  Covariance is estimated from daily factor changes and scaled by 252.  Duration is effective duration in years.  Spread duration (years) and duration times spread (years times basis points) are reported separately and are never used interchangeably.
+
+**Hand-calculated fixture.**  Three bonds with durations of 2, 6, and 10 years and weights of 0.5, 0.3, and 0.2 give a portfolio duration of 1.0 + 1.8 + 2.0 = 4.8 years.  Against benchmark weights of 0.4, 0.4, and 0.2, with annualized variances of 0.0004, 0.0009, and 0.0016 and no correlation, the active weights are +0.1, -0.1, and 0, so active variance is 0.01 x 0.0004 + 0.01 x 0.0009 = 0.000013 and tracking error is 36.06 bps.  `tests/test_core.py` asserts both figures.
+
+## Repository Layout
+
+| Path | Purpose |
+| --- | --- |
+| `infra/terraform/` | VPC, RDS PostgreSQL, Cognito, ECS Fargate, ALB, Ollama on EC2, IAM, Secrets Manager, CloudWatch |
+| `db/migrations/` | Point-in-time schema, versioned rule sets, proposals, audit log, row-level security, pgvector clauses |
+| `src/copilot/data/` | Synthetic universe, FRED loader, seed portfolios, point-in-time repository |
+| `src/copilot/risk/` | Factor risk model (key rate durations and DTS by spread bucket) |
+| `src/copilot/analytics.py` | Duration, DTS, factor covariance, tracking error |
+| `src/copilot/optimizer/` | cvxpy optimization, lot rounding, tested relaxation |
+| `src/copilot/compliance/` | Rule-set resolution and deterministic checks |
+| `src/copilot/parsing/` | Typed intent, semantic checks, model client |
+| `src/copilot/gateway/` | Policy-aware routing |
+| `src/copilot/rag/` | Clause citations and onboarding drafts |
+| `src/copilot/workflow/` | Durable proposal state machine and worker |
+| `src/copilot/report.py` | Structured report and narrative validator |
+| `src/copilot/auth.py`, `devtokens.py` | Cognito token validation; local development tokens |
+| `src/copilot/mcp_server/`, `web/` | MCP server over Streamable HTTP; FastAPI service and thin interface |
+| `src/copilot/eval/` | Scenarios and the evaluation harness |
+| `tests/` | Unit, workflow, boundary, and Postgres contract tests |
+
+## Getting Started
+
+The local stack runs entirely offline.  Without a database URL the service uses the in-memory repository and the stub parser.
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+pytest -q
+python -m copilot.eval.run_eval              # writes results/eval_results.md
+
+python -m copilot.devtokens --out .dev       # local signing key, jwks.json, user-a and user-b tokens
+DEV_JWKS_FILE=.dev/jwks.json uvicorn copilot.web.app:app --port 8000
+```
+
+Open http://localhost:8000 and paste the token from `.dev/user-a.token`.  User A is entitled to portfolio P1 and User B to P2.
+
+To run against PostgreSQL and the local model:
+
+```bash
+docker compose up -d                         # PostgreSQL with pgvector (migrations applied on first start), and Ollama
+docker compose exec ollama ollama pull qwen2.5:7b-instruct
+export DATABASE_URL=postgresql://copilot:copilot_dev_only@localhost:5432/copilot
+python -m copilot.data.load_fred             # Treasury yields from FRED
+python -m copilot.data.seed                  # synthetic universe, portfolios, rule sets
+python -m copilot.data.seed --with-clauses   # also embeds mandate clauses with Titan (needs AWS credentials)
+TEST_DATABASE_URL=$DATABASE_URL pytest -q    # adds the Postgres and row-level security contracts
+```
+
+## Deployment
+
+These steps require the owner's AWS account and are not automated by this repository.
+
+1. Enable access to the chosen Bedrock model (and Titan Text Embeddings V2) in the target region.
+2. Copy `infra/terraform/terraform.tfvars.example` to `terraform.tfvars` and set `allowed_cidrs`, `bedrock_model_arns`, and `external_model`.
+3. Run `terraform init` and `terraform apply`, then push the container image to the ECR repository in the outputs.
+4. Apply the migrations and run the seed and FRED loaders against the RDS endpoint.
+5. Create two Cognito users and add their `sub` values to `app_user` and `entitlement` (one per portfolio).
+6. Run `python -m copilot.eval.run_eval --live` and record the results.
+
+The ALB listens on HTTP for the demonstration; an ACM certificate and an HTTPS listener are required before any real use.
+
+## Deployment Checklist
+
+All of the code is complete.  What remains is a single deployment session in the owner's AWS account, followed by the live evaluation and the video.
+
+| Step | Action | Confirms |
+| --- | --- | --- |
+| 1 | Review the Terraform and CI configuration, then run `terraform apply` | Network, database, identity, compute, and logging are in place |
+| 2 | Build the container image and push it to ECR | The api and worker services start and `/health` responds |
+| 3 | Apply the migrations, then run the FRED loader and the seed with `--with-clauses` | Point-in-time holdings, rule sets, and embedded mandate clauses are loaded |
+| 4 | Create the two Cognito users and their entitlements | Sign-in, row-level security, and the MCP boundary work end to end |
+| 5 | Submit the demonstration request through the web interface and through MCP | Parsing, routing, optimization, compliance, and the narrative work against Ollama and Bedrock |
+| 6 | Run `python -m copilot.eval.run_eval --live` and record the results above | Live parsing accuracy, routing, and latency against the deployed system |
+| 7 | Push the repository to GitHub and record the five-minute video | CI passes, including `terraform validate` |

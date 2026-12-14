@@ -1,0 +1,47 @@
+"""Seeded scenarios shared by the tests and the evaluation harness."""
+from __future__ import annotations
+
+import dataclasses
+from datetime import UTC, datetime
+
+from copilot.data.seed import Seed
+
+DEMO_REQUEST = "Shorten duration by 0.5 years, cut BBB energy by 2 points, and keep tracking error under 75 bps"
+INFEASIBLE_REQUEST = "Shorten duration by 1.0 years and keep turnover under 3%"
+LATE_CORRECTION_AT = datetime(2026, 12, 14, 15, 0, tzinfo=UTC)
+
+
+def rounding_breach(seed: Seed) -> Seed:
+    """The pinned issuer's bonds trade in $1,000,000 lots and the client has tightened its issuer cap
+    to 2.9%.  The continuous solution sells down to the cap; rounding to whole lots does not."""
+    issuer = seed.portfolios["P1"]["pinned_issuer"]
+    for b in seed.bonds:
+        if b["issuer_id"] == issuer:
+            b["lot_size"] = 1_000_000
+    tightened = []
+    for rs in seed.rule_sets:
+        if rs.portfolio_id == "P1" and rs.version == 1:
+            rules = tuple(dataclasses.replace(r, params={**r.params, "max_weight": 0.029})
+                          if r.rule_type == "issuer_max" else r for r in rs.rules)
+            rs = dataclasses.replace(rs, rules=rules)
+        tightened.append(rs)
+    seed.rule_sets = tightened
+    return seed
+
+
+def without_rule_sets(seed: Seed, portfolio_id: str = "P1") -> Seed:
+    seed.rule_sets = [rs for rs in seed.rule_sets if rs.portfolio_id != portfolio_id]
+    return seed
+
+
+def late_rating_correction(seed: Seed) -> dict:
+    """Downgrade P1's largest BBB energy holding to BB, recorded after the fact.  The bond leaves the
+    BBB energy bucket the demo request trims, so a run that knows about the correction trades differently."""
+    held = {r["bond_id"]: r["par_amount"] for r in seed.holdings_rows if r["portfolio_id"] == "P1"}
+    sector = {b["bond_id"]: b["sector"] for b in seed.bonds}
+    energy_bbb = [r for r in seed.analytics_rows
+                  if r["bond_id"] in held and sector[r["bond_id"]] == "Energy" and r["rating"] == "BBB"]
+    target = max(energy_bbb, key=lambda r: held[r["bond_id"]])
+    row = {**target, "recorded_at": LATE_CORRECTION_AT, "rating": "BB", "is_ig": False}
+    seed.analytics_rows.append(row)
+    return row

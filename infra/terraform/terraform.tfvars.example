@@ -1,0 +1,6 @@
+region             = "us-west-2"
+allowed_cidrs      = ["203.0.113.10/32"]   # replace with your public IP
+bedrock_model_arns = [
+  # Copy the foundation-model and inference-profile ARNs you enabled in the Bedrock console.
+]
+external_model = "bedrock/<inference profile ID enabled in your account>"

@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fi-rebalancing-copilot"
+version = "0.1.0"
+description = "Fixed income rebalancing copilot: typed intent, deterministic optimization, governed rules, traceable proposals."
+requires-python = ">=3.11"
+dependencies = [
+  "numpy>=1.26",
+  "cvxpy>=1.5",
+  "clarabel>=0.9",
+  "pydantic>=2.6",
+  "psycopg[binary]>=3.1",
+  "litellm>=1.40",
+  "boto3>=1.34",
+  "mcp>=2",
+  "python-jose[cryptography]>=3.3",
+  "structlog>=24.1",
+  "fastapi>=0.110",
+  "uvicorn>=0.29",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.4"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.setuptools.packages.find]
+where = ["src"]

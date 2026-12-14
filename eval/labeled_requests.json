@@ -1,0 +1,39 @@
+{
+  "description": "Portfolio manager requests with the correct intent.  Offline runs use the deterministic stub; run with --live to measure the real models.",
+  "labeled": [
+    {"request": "Shorten duration by 0.5 years, cut BBB energy by 2 points, and keep tracking error under 75 bps",
+     "expected": {"duration_change_years": -0.5, "bucket": "Energy|BBB", "bucket_active_change": -0.02, "max_te_bps": 75}},
+    {"request": "Shorten duration by 0.25 years", "expected": {"duration_change_years": -0.25}},
+    {"request": "Reduce duration by 0.75 years and keep turnover under 12%", "expected": {"duration_change_years": -0.75, "max_turnover": 0.12}},
+    {"request": "Lengthen duration by 0.3 years", "expected": {"duration_change_years": 0.3}},
+    {"request": "Extend duration by 0.5 years with tracking error under 60 bps", "expected": {"duration_change_years": 0.5, "max_te_bps": 60}},
+    {"request": "Cut BBB energy by 1 points", "expected": {"bucket": "Energy|BBB", "bucket_active_change": -0.01}},
+    {"request": "Trim BBB financials by 1.5 points and keep turnover under 8%", "expected": {"bucket": "Financials|BBB", "bucket_active_change": -0.015, "max_turnover": 0.08}},
+    {"request": "Add A industrials by 1 points", "expected": {"bucket": "Industrials|A", "bucket_active_change": 0.01}},
+    {"request": "Shorten duration by half a year", "expected": {"duration_change_years": -0.5}},
+    {"request": "Lower duration by 0.4 years and keep tracking error under 70 bps", "expected": {"duration_change_years": -0.4, "max_te_bps": 70}},
+    {"request": "Reduce duration by 0.2 years, cut BBB energy by 1 points, keep turnover under 6%",
+     "expected": {"duration_change_years": -0.2, "bucket": "Energy|BBB", "bucket_active_change": -0.01, "max_turnover": 0.06}},
+    {"request": "Increase duration by 0.2 years", "expected": {"duration_change_years": 0.2}},
+    {"request": "Shorten duration by 0.6 years and keep tracking error under 80 bps", "expected": {"duration_change_years": -0.6, "max_te_bps": 80}},
+    {"request": "Cut BBB technology by 1 points", "expected": {"bucket": "Technology|BBB", "bucket_active_change": -0.01}},
+    {"request": "Shorten duration by 0.5 years and keep turnover under 10%", "expected": {"duration_change_years": -0.5, "max_turnover": 0.1}},
+    {"request": "Reduce BBB utilities by 0.5 points", "expected": {"bucket": "Utilities|BBB", "bucket_active_change": -0.005}},
+    {"request": "Shorten duration by 0.3 years, keep tracking error under 50 bps", "expected": {"duration_change_years": -0.3, "max_te_bps": 50}},
+    {"request": "Lengthen duration by 0.1 years and keep turnover under 5%", "expected": {"duration_change_years": 0.1, "max_turnover": 0.05}},
+    {"request": "Cut BBB energy by 3 points and keep tracking error under 90 bps", "expected": {"bucket": "Energy|BBB", "bucket_active_change": -0.03, "max_te_bps": 90}},
+    {"request": "Shorten duration by 1.0 years", "expected": {"duration_change_years": -1.0}},
+    {"request": "Reduce duration by 0.35 years", "expected": {"duration_change_years": -0.35}},
+    {"request": "Add A financials by 1 points and keep turnover under 7%", "expected": {"bucket": "Financials|A", "bucket_active_change": 0.01, "max_turnover": 0.07}},
+    {"request": "Shorten duration by 0.45 years and keep tracking error under 65 bps", "expected": {"duration_change_years": -0.45, "max_te_bps": 65}},
+    {"request": "Cut BBB industrials by 1 points", "expected": {"bucket": "Industrials|BBB", "bucket_active_change": -0.01}}
+  ],
+  "valid_but_wrong": [
+    {"request": "Shorten duration by 0.5 years", "wrong_parse": {"duration_change_years": 0.5}, "problem": "direction"},
+    {"request": "Lengthen duration by 0.3 years", "wrong_parse": {"duration_change_years": -0.3}, "problem": "direction"},
+    {"request": "Keep tracking error under 75 bps and shorten duration by 0.2 years", "wrong_parse": {"duration_change_years": -0.2, "max_te_bps": 0.75}, "problem": "unit"},
+    {"request": "Shorten duration by 0.4 years with tracking error under 60 bps", "wrong_parse": {"duration_change_years": -0.4, "max_te_bps": 6}, "problem": "unit"},
+    {"request": "Reduce duration by 0.25 years", "wrong_parse": {"duration_change_years": 0.25}, "problem": "direction"},
+    {"request": "Extend duration by 0.5 years and keep tracking error under 80 bps", "wrong_parse": {"duration_change_years": 0.5, "max_te_bps": 8000}, "problem": "unit"}
+  ]
+}

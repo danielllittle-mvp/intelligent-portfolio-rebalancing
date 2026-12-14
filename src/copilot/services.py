@@ -1,0 +1,49 @@
+"""Shared service layer used by both clients (web interface and MCP), so identity, entitlements, and
+data boundaries are identical regardless of how a portfolio manager connects."""
+from __future__ import annotations
+
+from dataclasses import asdict
+from datetime import date, datetime
+
+from copilot.compliance.rules import resolve_rule_set
+from copilot.workflow.engine import Engine
+from copilot.workflow.store import Proposal
+
+
+def proposal_view(p: Proposal, audit) -> dict:
+    return {"proposal_id": p.proposal_id, "state": p.state.value, "portfolio_id": p.portfolio_id,
+            "intent": p.intent, "error": p.error, "pinned_inputs": p.pinned_inputs, "result": p.result,
+            "audit": audit.for_proposal(p.proposal_id)}
+
+
+class CopilotService:
+    def __init__(self, engine: Engine, citations=None, as_of: date | None = None,
+                 known_as_of: datetime | None = None) -> None:
+        self.engine, self.citations = engine, citations
+        self.as_of, self.known_as_of = as_of, known_as_of
+
+    def portfolio(self, user_id: str, portfolio_id: str) -> dict:
+        snap = self.engine.repo.snapshot(user_id, portfolio_id, self.as_of, self.known_as_of)
+        return {"portfolio_id": portfolio_id, "snapshot_id": snap.snapshot_id, "positions": len(snap.par)}
+
+    def rule_set(self, user_id: str, portfolio_id: str) -> dict:
+        rs = resolve_rule_set(self.engine.repo.rule_sets(user_id, portfolio_id), portfolio_id, self.as_of)
+        rules = []
+        for r in rs.rules:
+            clause = self.citations.by_ref(portfolio_id, r.clause_ref) if self.citations else None
+            rules.append({**asdict(r), "citation": clause.body if clause else None})
+        return {"rule_set_id": rs.rule_set_id, "version": rs.version, "effective_from": str(rs.effective_from),
+                "rules": rules}
+
+    def propose(self, user_id: str, portfolio_id: str, request: str, idempotency_key: str) -> dict:
+        p = self.engine.submit(user_id, portfolio_id, request, idempotency_key, self.as_of, self.known_as_of)
+        return proposal_view(p, self.engine.audit)
+
+    def approve(self, user_id: str, proposal_id: str) -> dict:
+        return proposal_view(self.engine.approve(user_id, proposal_id), self.engine.audit)
+
+    def get(self, user_id: str, proposal_id: str) -> dict:
+        return proposal_view(self.engine.get(user_id, proposal_id), self.engine.audit)
+
+    def retry(self, user_id: str, proposal_id: str) -> dict:
+        return proposal_view(self.engine.retry(user_id, proposal_id), self.engine.audit)

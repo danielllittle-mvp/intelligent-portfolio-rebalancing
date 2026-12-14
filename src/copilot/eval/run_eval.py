@@ -1,0 +1,217 @@
+"""Evaluation harness.  Writes results/eval_results.md and prints the same table.
+
+Offline (default): the in-memory stack with the deterministic stub parser.  Parsing accuracy in this
+mode measures the stub, not a model; every other row measures the real pipeline logic.
+Live (--live): parsing and narratives use LiteLLMClient (Ollama locally, Bedrock externally).
+
+Run: python -m copilot.eval.run_eval [--live]
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import statistics
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+from pydantic import ValidationError
+
+from copilot.analytics import portfolio_duration, tracking_error_bps
+from copilot.compliance.rules import resolve_rule_set
+from copilot.data.repository import InMemoryRepository, NotEntitled
+from copilot.data.seed import AS_OF, RECORDED_AT, build_seed
+from copilot.eval import scenarios
+from copilot.gateway.policy import Route
+from copilot.parsing.intent import Intent, semantic_check
+from copilot.parsing.llm_parse import parse_request
+from copilot.parsing.stub_client import StubClient
+from copilot.rag.citations import Clause, ClauseIndex, HashingEmbedder, citation_recall
+from copilot.report import Row, validate_narrative
+from copilot.workflow.engine import Crash, Engine, EngineConfig
+from copilot.workflow.state import State
+from copilot.workflow.store import AuditLog, InMemoryProposalStore
+
+ROOT = Path(__file__).resolve().parents[3]
+FIELDS = ("duration_change_years", "bucket", "bucket_active_change", "max_turnover", "max_te_bps")
+
+
+def engine(seed=None, parser=None, store=None, crash_after=None, narrative_client=None) -> Engine:
+    return Engine(InMemoryRepository(seed or build_seed()), store or InMemoryProposalStore(),
+                  parser or StubClient(), AuditLog(), EngineConfig(narrative_client=narrative_client),
+                  crash_after=crash_after)
+
+
+def run(live: bool) -> list[tuple[str, str, str, str]]:
+    from copilot.parsing.llm_parse import LiteLLMClient
+    client = LiteLLMClient() if live else StubClient()
+    data = json.loads((ROOT / "eval" / "labeled_requests.json").read_text())
+    rows: list[tuple[str, str, str, str]] = []
+    add = lambda area, test, target, result: rows.append((area, test, target, result))
+
+    # Parsing accuracy and route mix
+    exact, routes = 0, {"local": 0, "external": 0, "failed": 0}
+    for case in data["labeled"]:
+        out = parse_request(case["request"], client)
+        routes[out.route or "failed"] += 1
+        if out.intent and all(_eq(getattr(out.intent, f), case["expected"].get(f)) for f in FIELDS):
+            exact += 1
+    n = len(data["labeled"])
+    add("Parsing", f"{n} labeled requests, exact match ({'live models' if live else 'stub, not a model'})",
+        "90% or better", f"{exact}/{n} ({exact / n:.0%}); routes {routes}")
+
+    caught = by_schema = 0
+    for c in data["valid_but_wrong"]:
+        try:
+            intent = Intent(**c["wrong_parse"])
+        except ValidationError:          # out-of-range values are rejected before semantic checks run
+            caught, by_schema = caught + 1, by_schema + 1
+            continue
+        caught += any(i.problem == c["problem"] for i in semantic_check(c["request"], intent))
+    add("Parsing", f"{len(data['valid_but_wrong'])} wrong parses (direction and unit errors) caught", "All",
+        f"{caught}/{len(data['valid_but_wrong'])} ({by_schema} by schema bounds, rest by semantic checks)")
+
+    # Rule resolution
+    e = engine(scenarios.without_rule_sets(build_seed()), client)
+    p = e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "rules", AS_OF, RECORDED_AT)
+    add("Rule resolution", "Proposals created past input resolution without an approved rule set", "0",
+        "0" if p.state == State.BLOCKED else "1")
+
+    # Citations
+    seed = build_seed()
+    index = ClauseIndex(HashingEmbedder())
+    index.add([Clause(**m) for m in seed.mandates])
+    recall = citation_recall(resolve_rule_set(seed.rule_sets, "P1", AS_OF), index)
+    add("Citations", "Each rule's source clause in the top 3 (offline hashing embedder)", "100%", f"{recall:.0%}")
+
+    # Math fixture
+    w, bench = np.array([0.5, 0.3, 0.2]), np.array([0.4, 0.4, 0.2])
+    ok = abs(portfolio_duration(w, np.array([2.0, 6.0, 10.0])) - 4.8) < 1e-12 and \
+        abs(tracking_error_bps(w, bench, np.diag([0.0004, 0.0009, 0.0016])) - 36.0555) < 1e-3
+    add("Math", "Hand-calculated three-bond fixture (4.80 years, 36.06 bps)", "Exact match", "Pass" if ok else "Fail")
+
+    # Rounding
+    e = engine(scenarios.rounding_breach(build_seed()), client)
+    p = e.approve("user-a", e.submit("user-a", "P1", "Shorten duration by 0.5 years and keep tracking error "
+                                     "under 75 bps", "round", AS_OF, RECORDED_AT).proposal_id)
+    add("Rounding", "Seeded case: issuer cap 2.9%, $1,000,000 lots", "Blocked", p.state.value.capitalize())
+
+    # Infeasibility
+    infeasible = ["Shorten duration by 1.0 years and keep turnover under 3%",
+                  "Shorten duration by 0.8 years and keep turnover under 2%",
+                  "Lengthen duration by 1.0 years and keep turnover under 3%"]
+    confirmed = 0
+    for i, req in enumerate(infeasible):
+        e = engine(parser=client)
+        p = e.approve("user-a", e.submit("user-a", "P1", req, f"inf{i}", AS_OF, RECORDED_AT).proposal_id)
+        relax = p.result.get("relaxation")
+        if p.state == State.BLOCKED and relax:
+            confirmed += 1
+    add("Infeasibility", f"{len(infeasible)} infeasible requests; tested turnover relaxation re-solves",
+        "Every time", f"{confirmed}/{len(infeasible)}")
+
+    # Narrative
+    e = engine(parser=client, narrative_client=client if live else None)
+    p = e.approve("user-a", e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "narr", AS_OF, RECORDED_AT).proposal_id)
+    report = [Row(**r) for r in p.result["report"]]
+    bad = validate_narrative(p.result["narrative"], report)
+    add("Narrative", f"Figures in the narrative that map to the report ({p.result['narrative_source']})", "100%",
+        "100%" if not bad else f"unmatched: {bad}")
+
+    # Entitlements
+    denied = 0
+    e = engine(parser=client)
+    pa = e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "ent", AS_OF, RECORDED_AT)
+    for attempt in (lambda: e.get("user-b", pa.proposal_id), lambda: e.submit("user-b", "P1", "x", "e2", AS_OF,
+                                                                              RECORDED_AT)):
+        try:
+            attempt()
+        except NotEntitled:
+            denied += 1
+    add("Entitlements", "User B requests User A's proposal and portfolio (service layer; web and MCP in tests)",
+        "Denied", f"{denied}/2 denied")
+
+    # Routing
+    e = engine(parser=StubClient(fail_routes={Route.LOCAL}))
+    p = e.submit("user-a", "P1", "Shorten duration by 0.5 years by selling $5mm of SYN00063", "route", AS_OF,
+                 RECORDED_AT)
+    add("Routing", "Holdings-bearing request whose local parse fails", "Fallback denied",
+        "Denied with status" if p.state == State.FAILED and "not permitted" in (p.error or "") else "Not denied")
+
+    # Idempotency
+    e = engine(parser=client)
+    a = e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "idem", AS_OF, RECORDED_AT)
+    b = e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "idem", AS_OF, RECORDED_AT)
+    add("Idempotency", "Same request retried with the same key", "Same proposal ID",
+        "Same" if a.proposal_id == b.proposal_id else "Different")
+
+    # Recovery
+    store, seed = InMemoryProposalStore(), build_seed()
+    crashing = engine(seed, client, store, crash_after=lambda s: s == State.APPROVED)
+    p = crashing.submit("user-a", "P1", scenarios.DEMO_REQUEST, "rec", AS_OF, RECORDED_AT)
+    try:
+        crashing.approve("user-a", p.proposal_id)
+    except Crash:
+        pass
+    engine(seed, client, store).resume_all()
+    add("Recovery", "Worker killed after approval, then restarted", "Resumes, approval kept",
+        store.get(p.proposal_id).state.value.capitalize())
+
+    # Lineage
+    seed = build_seed()
+    e = engine(seed, client)
+    first = e.approve("user-a", e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "l1", AS_OF, RECORDED_AT).proposal_id)
+    scenarios.late_rating_correction(seed)
+    replay = e.approve("user-a", e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "l2", AS_OF,
+                                          RECORDED_AT).proposal_id)
+    later = e.approve("user-a", e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "l3", AS_OF,
+                                         scenarios.LATE_CORRECTION_AT).proposal_id)
+    reproduced = replay.result["trades"] == first.result["trades"]
+    changed = later.result["trades"] != first.result["trades"]
+    add("Lineage", "Late rating correction; rerun at original known-as-of date", "Original reproduced",
+        f"{'Reproduced' if reproduced else 'Not reproduced'}; corrected run {'differs' if changed else 'same'}")
+
+    # Load
+    e = engine(parser=client)
+    def one(i: int) -> tuple[float, str, str, str]:
+        user, pid = ("user-a", "P1") if i % 2 == 0 else ("user-b", "P2")
+        t0 = time.perf_counter()
+        p = e.submit(user, pid, scenarios.DEMO_REQUEST if pid == "P1" else "Lengthen duration by 0.2 years",
+                     f"load-{i}", AS_OF, RECORDED_AT)
+        p = e.approve(user, p.proposal_id)
+        return time.perf_counter() - t0, p.proposal_id, user, p.requested_by
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        results = list(pool.map(one, range(20)))
+    lat = sorted(r[0] for r in results)
+    unique = len({r[1] for r in results}) == 20
+    leaks = sum(r[2] != r[3] for r in results)
+    add("Load", "20 concurrent requests across two users (in-memory, one process)", "p50 and p95; no leaks",
+        f"p50 {statistics.median(lat):.2f}s, p95 {lat[int(0.95 * len(lat)) - 1]:.2f}s; "
+        f"{'unique IDs' if unique else 'DUPLICATES'}; {leaks} cross-user")
+    return rows
+
+
+def _eq(a, b) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    if isinstance(a, float) or isinstance(b, float):
+        return abs(float(a) - float(b)) < 1e-9
+    return a == b
+
+
+def to_markdown(rows) -> str:
+    lines = ["| Area | Test | Target | Result |", "| --- | --- | --- | --- |"]
+    lines += [f"| {a} | {t} | {g} | {r} |" for a, t, g, r in rows]
+    return "\n".join(lines) + "\n"
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--live", action="store_true")
+    args = ap.parse_args()
+    md = to_markdown(run(args.live))
+    out = ROOT / "results"
+    out.mkdir(exist_ok=True)
+    (out / ("eval_results_live.md" if args.live else "eval_results.md")).write_text(md)
+    print(md)
