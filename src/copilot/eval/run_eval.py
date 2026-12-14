@@ -111,6 +111,30 @@ def run(live: bool) -> list[tuple[str, str, str, str]]:
     add("Infeasibility", f"{len(infeasible)} infeasible requests; tested turnover relaxation re-solves",
         "Every time", f"{confirmed}/{len(infeasible)}")
 
+    # Minimum change: requests do exactly what they ask, and nothing else
+    e = engine(parser=client)
+    p = e.approve("user-a", e.submit("user-a", "P1", "Shorten duration by 0.25 years", "minchg", AS_OF,
+                                     RECORDED_AT).proposal_id)
+    rows_ = {r["metric"]: r for r in p.result["report"]}
+    dts = rows_["Active DTS, Energy"]
+    te = rows_["Tracking error (annualized)"]
+    kept = abs(dts["after"] - dts["before"]) <= 0.15 * abs(dts["before"])
+    add("Minimum change", "Duration-only request; Energy credit overweight not requested to change",
+        "Overweight kept", f"{'Kept' if kept else 'Unwound'}: active Energy DTS {dts['before']} to {dts['after']}; "
+        f"tracking error {te['before']} to {te['after']} bps; one-way turnover "
+        f"{rows_['One-way turnover']['after']}%")
+    seed = build_seed()
+    e = engine(seed, client)
+    p = e.approve("user-a", e.submit("user-a", "P1", "Add A industrials by 1 points", "add", AS_OF,
+                                     RECORDED_AT).proposal_id)
+    from copilot.optimizer.solve import bucket_mask
+    bonds = {b["bond_id"]: b for b in seed.bonds}
+    added = sum(t["weight_change"] for t in p.result["trades"]
+                if bucket_mask([bonds[t["bond_id"]]], "Industrials|A")[0])
+    add("Bucket targets", "\"Add A industrials by 1 point\" (exact rating band, +/- 0.25% tolerance)",
+        "+1.00% +/- 0.25%", f"{added:+.2%} to A industrials; one-way turnover "
+        f"{p.result['turnover_one_way']:.2%}")
+
     # Narrative
     e = engine(parser=client, narrative_client=client if live else None)
     p = e.approve("user-a", e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "narr", AS_OF, RECORDED_AT).proposal_id)
@@ -167,10 +191,11 @@ def run(live: bool) -> list[tuple[str, str, str, str]]:
                                           RECORDED_AT).proposal_id)
     later = e.approve("user-a", e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "l3", AS_OF,
                                          scenarios.LATE_CORRECTION_AT).proposal_id)
-    reproduced = replay.result["trades"] == first.result["trades"]
-    changed = later.result["trades"] != first.result["trades"]
+    reproduced = replay.result["trades"] == first.result["trades"] and replay.result["report"] == first.result["report"]
+    changed = later.result["report"] != first.result["report"]
     add("Lineage", "Late rating correction; rerun at original known-as-of date", "Original reproduced",
-        f"{'Reproduced' if reproduced else 'Not reproduced'}; corrected run {'differs' if changed else 'same'}")
+        f"{'Reproduced' if reproduced else 'Not reproduced'}; corrected run's risk report "
+        f"{'reflects the correction' if changed else 'is unchanged'}")
 
     # Load
     e = engine(parser=client)

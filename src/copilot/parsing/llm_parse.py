@@ -18,14 +18,14 @@ from copilot.gateway.policy import DataClass, Decision, Route, decide
 from copilot.optimizer.solve import Targets
 from copilot.parsing.intent import Intent, SemanticIssue, semantic_check
 
-PROMPT_VERSION = "intent-v1"
+PROMPT_VERSION = "intent-v2"
 
 SYSTEM_PROMPT = """You convert a fixed income portfolio manager's rebalancing request into JSON.
 Return only a JSON object matching this schema: {schema}
 Rules:
 - duration_change_years is negative to shorten duration and positive to lengthen it, in years.
 - bucket is "<Sector>|<RatingBand>", for example "Energy|BBB".
-- bucket_active_change and max_turnover are decimals: 2 points or 2% is 0.02.
+- bucket_active_change and max_turnover are decimals: 2 points or 2% is 0.02.  Turnover is one-way.
 - max_te_bps is annualized tracking error in basis points: "75 bps" is 75.
 - Put any phrase you cannot map into "unparsed".  Never invent a constraint."""
 

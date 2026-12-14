@@ -37,12 +37,13 @@ class Row:
 
 
 def structured_report(before: dict, after: dict, snapshot_id: str, turnover: float, cost_bps: float,
-                      n_trades: int) -> list[Row]:
+                      n_trades: int, n_warnings: int = 0) -> list[Row]:
     rows = [Row(label, unit, round(before[key], dp), round(after[key], dp), snapshot_id)
             for key, label, unit, dp in ROWS]
-    rows += [Row("Turnover", "% of NAV", 0.0, round(100 * turnover, 2), snapshot_id),
+    rows += [Row("One-way turnover", "% of NAV", 0.0, round(100 * turnover, 2), snapshot_id),
              Row("Estimated transaction cost", "bps of NAV", 0.0, round(cost_bps, 1), snapshot_id),
-             Row("Number of trades", "count", 0, n_trades, snapshot_id)]
+             Row("Number of trades", "count", 0, n_trades, snapshot_id),
+             Row("Requested targets missed after rounding", "count", 0, n_warnings, snapshot_id)]
     return rows
 
 
@@ -50,8 +51,11 @@ def template_narrative(rows: list[Row], binding: str | None) -> str:
     r = {row.metric: row for row in rows}
     te, dur = r["Tracking error (annualized)"], r["Duration"]
     text = (f"The proposal moves duration from {dur.before:.2f} to {dur.after:.2f} years and tracking error "
-            f"from {te.before:.1f} to {te.after:.1f} bps, with turnover of {r['Turnover'].after:.2f}% of NAV "
-            f"across {int(r['Number of trades'].after)} trades.")
+            f"from {te.before:.1f} to {te.after:.1f} bps, with one-way turnover of "
+            f"{r['One-way turnover'].after:.2f}% of NAV across {int(r['Number of trades'].after)} trades.")
+    missed = int(r["Requested targets missed after rounding"].after)
+    if missed:
+        text += f"  {missed} requested target(s) fall outside tolerance after lot rounding; see the warnings."
     if binding:
         text += f"  The binding constraint was {binding}."
     return text

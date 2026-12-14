@@ -187,11 +187,12 @@ class Engine:
             relax = find_relaxation(problem, targets, rs)
             return self._block(p, "Infeasible as requested", relaxation=asdict(relax) if relax else None)
         rows = structured_report(res.before, res.after, snap.snapshot_id, res.turnover, res.estimated_cost_bps,
-                                 len(res.trades))
+                                 len(res.trades), len(res.warnings))
         text, source = narrative(rows, None, self.cfg.narrative_client)
         p.result = {**p.result, "status": res.status, "trades": [asdict(t) for t in res.trades],
                     "report": [asdict(r) for r in rows], "narrative": text, "narrative_source": source,
-                    "breaches": [asdict(b) for b in res.breaches], "rounding_drift": res.rounding_drift,
+                    "breaches": [asdict(b) for b in res.breaches], "warnings": res.warnings,
+                    "turnover_one_way": res.turnover, "rounding_drift": res.rounding_drift,
                     "cash_after": res.cash_after}
         p.state = advance(p.state, State.OPTIMIZED)
         self.audit.record(p.proposal_id, p.requested_by, "optimized", n_trades=len(res.trades),

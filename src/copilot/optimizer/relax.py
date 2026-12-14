@@ -49,7 +49,7 @@ def find_relaxation(p: Problem, t: Targets, rs: RuleSet) -> Relaxation | None:
             tested += step
         if not _feasible(p, replace(t, **{axis: tested}), rs):   # confirm before reporting
             continue
-        label = "turnover" if axis == "max_turnover" else "tracking error"
+        label = "one-way turnover" if axis == "max_turnover" else "tracking error"
         shown = f"{tested:.1%}" if axis == "max_turnover" else f"{tested:.0f} bps"
         asked = f"{requested:.1%}" if axis == "max_turnover" else f"{requested:.0f} bps"
         return Relaxation(axis, requested, tested, unit,

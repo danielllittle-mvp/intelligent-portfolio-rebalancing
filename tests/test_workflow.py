@@ -161,7 +161,9 @@ def test_late_correction_rerun_reproduces_original():
     corrected = engine.approve("user-a", engine.submit("user-a", "P1", REQ, "k3", AS_OF,
                                                        scenarios.LATE_CORRECTION_AT).proposal_id)
     assert replay.result["trades"] == first.result["trades"]
-    assert corrected.result["trades"] != first.result["trades"]
+    # The corrected run uses the corrected analytics: its risk report differs (the bond leaves the
+    # Energy spread bucket), even where the minimum-change trade list happens to be the same.
+    assert corrected.result["report"] != first.result["report"]
     assert corrected.pinned_inputs["snapshot_id"] != first.pinned_inputs["snapshot_id"]
 
 

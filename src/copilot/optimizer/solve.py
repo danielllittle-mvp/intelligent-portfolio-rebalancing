@@ -1,4 +1,12 @@
-"""Tracking-error optimization with lot rounding.
+"""Minimum-change rebalancing with lot rounding.
+
+The objective is to change the portfolio as little as possible: transaction costs plus the risk of
+the trade list itself, (w - w0)' Sigma (w - w0).  The portfolio manager's request and the mandate
+rules are constraints.  The portfolio is not pulled toward the benchmark unless the request asks for
+it, so deliberate active positions that the request does not mention are kept.
+
+Turnover is one-way: half of the sum of absolute weight changes, which for a self-funded rebalance
+equals the value bought (or sold) as a fraction of NAV.
 
 The optimizer decides weights; rounding converts them to tradable lots; compliance and risk are
 then recomputed from the rounded portfolio, which is what would actually be traded.
@@ -12,6 +20,16 @@ import numpy as np
 
 from copilot.compliance.rules import RuleSet
 
+# Hard mandate limits are imposed this far inside the limit, so that solver tolerance can never
+# produce a weight that the compliance check (tolerance 1e-9) reports as a breach.
+MANDATE_MARGIN = 1e-6
+
+
+# Weight on the squared miss from each requested target, measured in units of its tolerance.  The
+# tolerance band stays a hard constraint; this pulls the answer to the middle of the band instead
+# of its nearest edge, so "shorten by 0.5 years" delivers about 0.5, not 0.45.
+TARGET_PULL = 1e-3
+
 
 @dataclass
 class Problem:
@@ -22,6 +40,7 @@ class Problem:
     costs: np.ndarray            # one-way cost per unit weight, decimal
     bonds: list[dict]            # issuer_id, sector, is_ig, bond_id, rating
     cost_aversion: float = 1.0
+    risk_aversion: float = 1.0   # weight on the trade list's own risk, (w - w0)' Sigma (w - w0)
     cash_buffer: float = 0.0
 
 
@@ -30,8 +49,9 @@ class Targets:
     duration_change: float | None = None       # years, e.g. -0.5
     duration_tolerance: float = 0.05           # years
     bucket: str | None = None                  # e.g. "Energy|BBB"
-    bucket_active_change: float | None = None  # decimal, e.g. -0.02
-    max_turnover: float | None = None          # decimal, sum of |trades|
+    bucket_active_change: float | None = None  # decimal, e.g. -0.02 (cut) or +0.01 (add)
+    bucket_tolerance: float = 0.0025           # decimal, 25 bps either side of the bucket target
+    max_turnover: float | None = None          # decimal, one-way: 0.5 x sum of |trades|
     max_te_bps: float | None = None            # annualized, bps
 
 
@@ -41,9 +61,21 @@ class Solution:
     weights: np.ndarray | None
 
 
-def _bucket_mask(bonds: list[dict], bucket: str) -> np.ndarray:
-    sector, rating_band = bucket.split("|")
-    return np.array([b["sector"] == sector and b["rating"].startswith(rating_band) for b in bonds], dtype=float)
+def rating_band(rating: str) -> str:
+    """Letter rating without notch modifiers: "A-" and "A+" are band "A"; "AA" is never band "A"."""
+    return rating.rstrip("+-")
+
+
+def bucket_mask(bonds: list[dict], bucket: str) -> np.ndarray:
+    sector, band = bucket.split("|")
+    return np.array([b["sector"] == sector and rating_band(b["rating"]) == band for b in bonds], dtype=float)
+
+
+def one_way_turnover(trades):
+    """Half of the sum of absolute weight changes; works on numpy arrays and cvxpy expressions."""
+    if isinstance(trades, np.ndarray):
+        return 0.5 * float(np.abs(trades).sum())
+    return 0.5 * cp.sum(cp.abs(trades))
 
 
 def solve(p: Problem, t: Targets, rule_set: RuleSet) -> Solution:
@@ -52,19 +84,27 @@ def solve(p: Problem, t: Targets, rule_set: RuleSet) -> Solution:
     active = w - p.benchmark
     trades = w - p.current
 
-    objective = cp.Minimize(cp.quad_form(active, cp.psd_wrap(p.sigma))
-                            + p.cost_aversion * cp.sum(cp.multiply(p.costs, cp.abs(trades))))
+    # Change as little as possible: costs plus the risk of the trades.  Tracking error to the
+    # benchmark enters only as a constraint, and only when the request sets one.
+    cost = (p.cost_aversion * cp.sum(cp.multiply(p.costs, cp.abs(trades)))
+            + p.risk_aversion * cp.quad_form(trades, cp.psd_wrap(p.sigma)))
+    pull = 0
     cons = [cp.sum(w) == 1.0 - p.cash_buffer, w >= 0]
 
     if t.duration_change is not None:
         target = float(p.current @ p.durations) + t.duration_change
-        cons += [cp.abs(w @ p.durations - target) <= t.duration_tolerance]
+        miss = w @ p.durations - target
+        cons += [cp.abs(miss) <= t.duration_tolerance]
+        pull += cp.square(miss / t.duration_tolerance)
     if t.bucket and t.bucket_active_change is not None:
-        m = _bucket_mask(p.bonds, t.bucket)
-        current_active = float(m @ (p.current - p.benchmark))
-        cons += [m @ active <= current_active + t.bucket_active_change]
+        m = bucket_mask(p.bonds, t.bucket)
+        target = float(m @ (p.current - p.benchmark)) + t.bucket_active_change
+        miss = m @ active - target
+        cons += [cp.abs(miss) <= t.bucket_tolerance]
+        pull += cp.square(miss / t.bucket_tolerance)
+    objective = cp.Minimize(cost + TARGET_PULL * pull)
     if t.max_turnover is not None:
-        cons += [cp.sum(cp.abs(trades)) <= t.max_turnover]
+        cons += [one_way_turnover(trades) <= t.max_turnover]
     if t.max_te_bps is not None:
         chol = np.linalg.cholesky(p.sigma + 1e-12 * np.eye(n))
         cons += [cp.norm(chol.T @ active, 2) <= t.max_te_bps / 10_000]
@@ -75,10 +115,10 @@ def solve(p: Problem, t: Targets, rule_set: RuleSet) -> Solution:
             exempt = set(rule.params.get("exempt_sectors", []))
             for issuer in {b["issuer_id"] for b in p.bonds if b["sector"] not in exempt}:
                 idx = [i for i, b in enumerate(p.bonds) if b["issuer_id"] == issuer and b["sector"] not in exempt]
-                cons += [cp.sum(w[idx]) <= rule.params["max_weight"]]
+                cons += [cp.sum(w[idx]) <= rule.params["max_weight"] - MANDATE_MARGIN]
         elif rule.rule_type == "ig_min":
             ig = np.array([b["is_ig"] for b in p.bonds], dtype=float)
-            cons += [ig @ w >= rule.params["min_weight"]]
+            cons += [ig @ w >= rule.params["min_weight"] + MANDATE_MARGIN]
         elif rule.rule_type == "exclusion":
             banned = set(rule.params["bond_ids"])
             cons += [w[i] == 0 for i, b in enumerate(p.bonds) if b["bond_id"] in banned]
