@@ -14,6 +14,7 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 
 from copilot.auth import TokenVerifier, Unauthorized
+from copilot.compliance.governance import GovernanceError
 from copilot.data.repository import NotEntitled
 from copilot.services import CopilotService
 from copilot.workflow.store import IdempotencyConflict
@@ -45,7 +46,7 @@ def _guard(fn, *args):
         return fn(_user(), *args)
     except NotEntitled as exc:
         return {"error": "forbidden", "detail": str(exc)}
-    except IdempotencyConflict as exc:
+    except (IdempotencyConflict, GovernanceError) as exc:
         return {"error": "conflict", "detail": str(exc)}
 
 
@@ -72,6 +73,18 @@ def build_mcp(service: CopilotService, verifier: TokenVerifier | None, resource_
     def propose_rebalance(portfolio_id: str, request: str, idempotency_key: str | None = None) -> dict:
         """Start (or, with the same idempotency key, resume) a rebalance proposal.  Never sends orders."""
         return _guard(service.propose, portfolio_id, request, idempotency_key or uuid.uuid4().hex)
+
+    @mcp.tool()
+    def draft_rule_set(portfolio_id: str, effective_from: str) -> dict:
+        """Draft a new mandate rule set from the portfolio's policy clauses (ISO date for effective_from).
+        The draft governs nothing until a mandate reviewer approves it in the web interface; agents
+        connected through MCP cannot approve rule sets."""
+        return _guard(service.draft_rule_set, portfolio_id, effective_from)
+
+    @mcp.tool()
+    def get_rule_set_draft(rule_set_id: str) -> dict:
+        """A rule set's status, rules, open clauses, and anything still blocking its approval."""
+        return _guard(service.get_rule_set_draft, rule_set_id)
 
     @mcp.tool()
     def approve_intent(proposal_id: str) -> dict:

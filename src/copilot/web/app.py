@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from copilot.auth import TokenVerifier, Unauthorized
+from copilot.compliance.governance import GovernanceError
 from copilot.data.repository import NotEntitled
 from copilot.services import CopilotService
 from copilot.workflow.store import IdempotencyConflict
@@ -23,6 +24,24 @@ class ProposeBody(BaseModel):
     portfolio_id: str
     request: str
     idempotency_key: str | None = None
+
+
+class DraftBody(BaseModel):
+    effective_from: str          # ISO date
+
+
+class ParamsBody(BaseModel):
+    params: dict
+
+
+class RuleBody(BaseModel):
+    rule_type: str
+    params: dict
+    clause_ref: str
+
+
+class ReasonBody(BaseModel):
+    reason: str
 
 
 def create_app(service: CopilotService, verifier: TokenVerifier, mcp=None) -> FastAPI:
@@ -53,7 +72,7 @@ def create_app(service: CopilotService, verifier: TokenVerifier, mcp=None) -> Fa
             return fn(*args)
         except NotEntitled as exc:
             raise HTTPException(403, str(exc)) from exc
-        except IdempotencyConflict as exc:
+        except (IdempotencyConflict, GovernanceError) as exc:
             raise HTTPException(409, str(exc)) from exc
 
     @app.get("/health")
@@ -76,6 +95,37 @@ def create_app(service: CopilotService, verifier: TokenVerifier, mcp=None) -> Fa
     @app.post("/proposals/{proposal_id}/retry")
     def retry(proposal_id: str, uid: str = Depends(user)) -> dict:
         return guarded(service.retry, uid, proposal_id)
+
+    # ---- mandate governance: drafting is open to entitled users and reviewers; approving and
+    # rejecting require a mandate reviewer who did not create the draft (enforced in the service and
+    # again in the database).
+    @app.post("/portfolios/{portfolio_id}/rule-sets")
+    def draft_rule_set(portfolio_id: str, body: DraftBody, uid: str = Depends(user)) -> dict:
+        return guarded(service.draft_rule_set, uid, portfolio_id, body.effective_from)
+
+    @app.get("/rule-sets/{rule_set_id}")
+    def get_rule_set(rule_set_id: str, uid: str = Depends(user)) -> dict:
+        return guarded(service.get_rule_set_draft, uid, rule_set_id)
+
+    @app.patch("/rule-sets/{rule_set_id}/rules/{rule_id}")
+    def edit_rule(rule_set_id: str, rule_id: str, body: ParamsBody, uid: str = Depends(user)) -> dict:
+        return guarded(service.edit_rule, uid, rule_set_id, rule_id, body.params)
+
+    @app.post("/rule-sets/{rule_set_id}/rules")
+    def add_rule(rule_set_id: str, body: RuleBody, uid: str = Depends(user)) -> dict:
+        return guarded(service.add_rule, uid, rule_set_id, body.rule_type, body.params, body.clause_ref)
+
+    @app.post("/rule-sets/{rule_set_id}/clauses/{clause_ref}/dismiss")
+    def dismiss_clause(rule_set_id: str, clause_ref: str, body: ReasonBody, uid: str = Depends(user)) -> dict:
+        return guarded(service.dismiss_clause, uid, rule_set_id, clause_ref, body.reason)
+
+    @app.post("/rule-sets/{rule_set_id}/approve")
+    def approve_rule_set(rule_set_id: str, uid: str = Depends(user)) -> dict:
+        return guarded(service.approve_rule_set, uid, rule_set_id)
+
+    @app.post("/rule-sets/{rule_set_id}/reject")
+    def reject_rule_set(rule_set_id: str, body: ReasonBody, uid: str = Depends(user)) -> dict:
+        return guarded(service.reject_rule_set, uid, rule_set_id, body.reason)
 
     @app.get("/proposals/{proposal_id}")
     def get(proposal_id: str, uid: str = Depends(user)) -> dict:
@@ -137,6 +187,8 @@ def _default_app() -> FastAPI:
         engine = Engine(PostgresRepository(conn), PostgresProposalStore(conn), LiteLLMClient(), AuditLog(conn),
                         EngineConfig(narrative_client=LiteLLMClient()))
         citations = PgClauseIndex(conn, TitanEmbedder(config.AWS_REGION))
+        from copilot.compliance.governance import MandateGovernance, PostgresMandateStore
+        governance = MandateGovernance(PostgresMandateStore(conn), citations.clauses_for, engine.audit)
     else:
         from copilot.data.repository import InMemoryRepository
         from copilot.data.seed import build_seed
@@ -147,7 +199,9 @@ def _default_app() -> FastAPI:
         engine = Engine(InMemoryRepository(seed), InMemoryProposalStore(), StubClient(), AuditLog())
         citations = ClauseIndex(HashingEmbedder())
         citations.add([Clause(**m) for m in seed.mandates])
-    service = CopilotService(engine, citations, as_of=AS_OF, known_as_of=RECORDED_AT)
+        from copilot.compliance.governance import InMemoryMandateStore, MandateGovernance
+        governance = MandateGovernance(InMemoryMandateStore(seed), citations.clauses_for, engine.audit)
+    service = CopilotService(engine, citations, as_of=AS_OF, known_as_of=RECORDED_AT, governance=governance)
     from copilot.mcp_server.server import build_mcp
     mcp = build_mcp(service, verifier, resource_url=os.environ.get("PUBLIC_URL", "http://localhost:8000") + "/mcp")
     return create_app(service, verifier, mcp)

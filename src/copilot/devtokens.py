@@ -45,6 +45,6 @@ if __name__ == "__main__":
     out.mkdir(exist_ok=True)
     pem, jwks = make_keypair()
     (out / "jwks.json").write_text(json.dumps(jwks))
-    for user in ("user-a", "user-b"):
+    for user in ("user-a", "user-b", "user-c"):
         (out / f"{user}.token").write_text(issue(pem, user))
-    print(f"Wrote {out}/jwks.json and tokens for user-a and user-b")
+    print(f"Wrote {out}/jwks.json and tokens for user-a, user-b, and user-c (compliance reviewer)")

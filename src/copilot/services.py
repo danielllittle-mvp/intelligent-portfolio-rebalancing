@@ -18,9 +18,10 @@ def proposal_view(p: Proposal, audit) -> dict:
 
 class CopilotService:
     def __init__(self, engine: Engine, citations=None, as_of: date | None = None,
-                 known_as_of: datetime | None = None) -> None:
+                 known_as_of: datetime | None = None, governance=None) -> None:
         self.engine, self.citations = engine, citations
         self.as_of, self.known_as_of = as_of, known_as_of
+        self.governance = governance
 
     def portfolio(self, user_id: str, portfolio_id: str) -> dict:
         snap = self.engine.repo.snapshot(user_id, portfolio_id, self.as_of, self.known_as_of)
@@ -47,3 +48,30 @@ class CopilotService:
 
     def retry(self, user_id: str, proposal_id: str) -> dict:
         return proposal_view(self.engine.retry(user_id, proposal_id), self.engine.audit)
+
+    # ---- mandate governance (draft, complete, approve) -------------------------------------------
+    def _gov(self):
+        if self.governance is None:
+            raise RuntimeError("Mandate governance is not configured")
+        return self.governance
+
+    def draft_rule_set(self, user_id: str, portfolio_id: str, effective_from: str) -> dict:
+        return self._gov().draft(user_id, portfolio_id, date.fromisoformat(effective_from)).view()
+
+    def get_rule_set_draft(self, user_id: str, rule_set_id: str) -> dict:
+        return self._gov().get(user_id, rule_set_id).view()
+
+    def edit_rule(self, user_id: str, rule_set_id: str, rule_id: str, params: dict) -> dict:
+        return self._gov().set_params(user_id, rule_set_id, rule_id, params).view()
+
+    def add_rule(self, user_id: str, rule_set_id: str, rule_type: str, params: dict, clause_ref: str) -> dict:
+        return self._gov().add_rule(user_id, rule_set_id, rule_type, params, clause_ref).view()
+
+    def dismiss_clause(self, user_id: str, rule_set_id: str, clause_ref: str, reason: str) -> dict:
+        return self._gov().dismiss_clause(user_id, rule_set_id, clause_ref, reason).view()
+
+    def approve_rule_set(self, user_id: str, rule_set_id: str) -> dict:
+        return self._gov().approve(user_id, rule_set_id).view()
+
+    def reject_rule_set(self, user_id: str, rule_set_id: str, reason: str) -> dict:
+        return self._gov().reject(user_id, rule_set_id, reason).view()

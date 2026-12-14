@@ -39,6 +39,35 @@ class RuleSet:
     rules: tuple[Rule, ...] = field(default_factory=tuple)
 
 
+def validate_rule(rule: Rule) -> list[str]:
+    """Problems that stop a rule from being approved (empty list means complete and well-formed)."""
+    p, out = rule.params, []
+
+    def fraction(key: str) -> None:
+        v = p.get(key)
+        if not isinstance(v, (int, float)) or not 0 < v <= 1:
+            out.append(f"{rule.rule_id}: {key} must be a fraction of NAV between 0 and 1 (got {v!r})")
+
+    if rule.rule_type not in RULE_TYPES:
+        out.append(f"{rule.rule_id}: unsupported rule type {rule.rule_type!r}")
+    elif rule.rule_type in ("issuer_max", "sector_max"):
+        fraction("max_weight")
+        if rule.rule_type == "sector_max" and not p.get("sector"):
+            out.append(f"{rule.rule_id}: sector is required")
+    elif rule.rule_type == "ig_min":
+        fraction("min_weight")
+    elif rule.rule_type == "exclusion":
+        if not p.get("bond_ids"):
+            out.append(f"{rule.rule_id}: the restricted list is empty; attach the client's list before approval")
+    elif rule.rule_type == "duration_band":
+        v = p.get("max_active_years")
+        if not isinstance(v, (int, float)) or not 0 < v <= 10:
+            out.append(f"{rule.rule_id}: max_active_years must be between 0 and 10 years (got {v!r})")
+    if not rule.clause_ref:
+        out.append(f"{rule.rule_id}: every rule must cite the mandate clause it implements")
+    return out
+
+
 def resolve_rule_set(candidates: list[RuleSet], portfolio_id: str, as_of: date) -> RuleSet:
     """Return the single approved rule set effective on as_of, or raise."""
     matches = [

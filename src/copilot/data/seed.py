@@ -36,6 +36,7 @@ class Seed:
     benchmark: dict[str, float]
     rule_sets: list[RuleSet]
     mandates: list[dict] = field(default_factory=list)   # portfolio_id, clause_ref, body
+    reviewers: set[tuple[str, str]] = field(default_factory=set)   # (user_id, portfolio_id): mandate reviewers
 
 
 ANALYTIC_FIELDS = ("rating", "is_ig", "price", "yield_pct", "oas_bps", "eff_duration", "spread_duration",
@@ -137,7 +138,7 @@ def build_seed(seed: int = 7) -> Seed:
                                   "valid_to": FAR_FUTURE, "recorded_at": RECORDED_AT, "par_amount": par})
 
     return Seed(
-        users={"user-a": "Portfolio Manager A", "user-b": "Portfolio Manager B"},
+        users={"user-a": "Portfolio Manager A", "user-b": "Portfolio Manager B", "user-c": "Compliance Reviewer C"},
         portfolios={"P1": {"name": "Core Plus Fixed Income", "benchmark_id": "BM1", "nav": NAV["P1"],
                            "pinned_issuer": pinned},
                     "P2": {"name": "Intermediate Credit", "benchmark_id": "BM1", "nav": NAV["P2"]}},
@@ -148,6 +149,9 @@ def build_seed(seed: int = 7) -> Seed:
         benchmark={b["bond_id"]: float(w) for b, w in zip(bonds, bench)},
         rule_sets=_rule_sets(),
         mandates=_mandate_text("P1", 80) + _mandate_text("P2", 80),
+        # The compliance reviewer approves mandate rule sets for both portfolios but holds no
+        # portfolio entitlement, so it cannot see holdings or proposals.
+        reviewers={("user-c", "P1"), ("user-c", "P2")},
     )
 
 
@@ -158,6 +162,7 @@ def write_to_postgres(conn, s: Seed) -> None:
         cur.executemany("INSERT INTO portfolio VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
                         [(pid, p["name"], p["benchmark_id"]) for pid, p in s.portfolios.items()])
         cur.executemany("INSERT INTO entitlement VALUES (%s, %s) ON CONFLICT DO NOTHING", sorted(s.entitlements))
+        cur.executemany("INSERT INTO mandate_reviewer VALUES (%s, %s) ON CONFLICT DO NOTHING", sorted(s.reviewers))
         cur.executemany("INSERT INTO bond (bond_id, issuer_id, sector, lot_size, is_synthetic) "
                         "VALUES (%s, %s, %s, %s, true) ON CONFLICT DO NOTHING",
                         [(b["bond_id"], b["issuer_id"], b["sector"], b["lot_size"]) for b in s.bonds])

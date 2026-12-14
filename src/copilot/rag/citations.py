@@ -86,6 +86,9 @@ class ClauseIndex:
     def by_ref(self, portfolio_id: str, clause_ref: str) -> Clause | None:
         return next((c for c in self.clauses if c.portfolio_id == portfolio_id and c.clause_ref == clause_ref), None)
 
+    def clauses_for(self, portfolio_id: str) -> list[Clause]:
+        return [c for c in self.clauses if c.portfolio_id == portfolio_id]
+
     def search(self, query: str, portfolio_id: str, k: int = 3) -> list[Hit]:
         idx = [i for i, c in enumerate(self.clauses) if c.portfolio_id == portfolio_id]   # tenant filter first
         if not idx:
@@ -124,6 +127,14 @@ class PgClauseIndex:
             row = cur.fetchone()
         self.conn.commit()
         return Clause(portfolio_id, clause_ref, row[0]) if row else None
+
+    def clauses_for(self, portfolio_id: str) -> list[Clause]:
+        with self.conn.cursor() as cur:
+            cur.execute("SELECT clause_ref, body FROM mandate_clause WHERE portfolio_id = %s ORDER BY clause_ref",
+                        (portfolio_id,))
+            rows = cur.fetchall()
+        self.conn.commit()
+        return [Clause(portfolio_id, ref, body) for ref, body in rows]
 
     def search(self, user_id: str, query: str, portfolio_id: str, k: int = 3) -> list[Hit]:
         vec = "[" + ",".join(f"{x:.6f}" for x in self.embedder.embed(query)) + "]"

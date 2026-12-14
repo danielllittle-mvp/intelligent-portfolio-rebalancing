@@ -135,6 +135,44 @@ def run(live: bool) -> list[tuple[str, str, str, str]]:
         f"{', cites IPS 3.1' if names_clause else ''}"
         f"{', no relaxation offered' if outside.result.get('relaxation') is None else ', RELAXATION OFFERED'}")
 
+    # Mandate onboarding: drafted from the policy text, completed, approved by a second person
+    from datetime import UTC as _UTC
+    from datetime import date as _date
+    from datetime import datetime as _datetime
+
+    from copilot.compliance.governance import GovernanceError, InMemoryMandateStore, MandateGovernance
+    gseed = build_seed()
+    gseed.mandates.append({"portfolio_id": "P1", "clause_ref": "IPS 4.4",
+                           "body": "Obligations of the U.S. Treasury shall not exceed 24.5% of the Account's assets."})
+    gov = MandateGovernance(InMemoryMandateStore(gseed),
+                            lambda pid: [Clause(**m) for m in gseed.mandates if m["portfolio_id"] == pid],
+                            AuditLog(), now=lambda: _datetime(2026, 12, 13, tzinfo=_UTC))
+    draft = gov.draft("user-a", "P1", _date(2026, 12, 15))
+    drafted, open_at_draft = len(draft.rule_set.rules), list(draft.open_clauses)
+    refusals = []
+    for actor, label in (("user-c", "incomplete"), ("user-a", "not a reviewer")):
+        try:
+            gov.approve(actor, draft.rule_set.rule_set_id)
+        except (GovernanceError, NotEntitled):
+            refusals.append(label)
+    rsid = draft.rule_set.rule_set_id
+    excl = next(r for r in draft.rule_set.rules if r.rule_type == "exclusion")
+    gov.set_params("user-c", rsid, excl.rule_id, {"bond_ids": ["SYN00013"]})
+    gov.add_rule("user-c", rsid, "sector_max", {"sector": "Treasury", "max_weight": 0.245}, "IPS 4.4")
+    approved = gov.approve("user-c", rsid)
+    own = gov.draft("user-c", "P1", _date(2026, 12, 20))
+    try:
+        gov.approve("user-c", own.rule_set.rule_set_id)
+        refusals.append("SELF-APPROVAL ALLOWED")
+    except GovernanceError:
+        refusals.append("self-approval")
+    governing = resolve_rule_set(gseed.rule_sets, "P1", _date(2026, 12, 20)).rule_set_id
+    add("Mandate onboarding", f"Draft from policy text ({drafted} rules drafted; {', '.join(open_at_draft)} "
+        "sent to review), complete, approve by a second person",
+        "Refused until complete and four-eyes; then governs",
+        f"Refused: {', '.join(refusals)}; approved {approved.rule_set.rule_set_id} by "
+        f"{approved.approved_by} (drafted by {approved.created_by}); governs 2026-12-20: {governing}")
+
     # Idempotency scoped to the caller and bound to the request
     e = engine(parser=client)
     a = e.submit("user-a", "P1", scenarios.DEMO_REQUEST, "shared", AS_OF, RECORDED_AT)
