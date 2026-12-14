@@ -48,5 +48,5 @@ resource "aws_instance" "model" {
     systemctl daemon-reload && systemctl restart ollama
     sudo -u ollama ollama pull ${var.local_model}
   EOT
-  tags = { Name = "${var.project}-model" }
+  tags      = { Name = "${var.project}-model" }
 }
